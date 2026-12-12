@@ -914,22 +914,104 @@ def test_p001_p002_p004_p006_isolated_corruption_crossbind_and_regression_parent
     with pytest.raises(RollbackTargetError, match="cross-binding"):
         le.rollback("rb-null-id", expected_epoch=3, target_manifest_digest=gen1.digest, created_at="t", required_eco_version="eco-v1")
 
-    # 11. NEW-01 (True vs 1 return_value type confusion) + P0-01 (Gate check on tampered require_idempotency with replay kept) + P0-06 (parent_obs before_state/return_value check):
+    # 11. P0-06 isolated tests: (a) dataclasses.replace(before_state=...) changes digest,
+    # and (b) contradictory parent_obs with valid parent_obs_digest is rejected by BOTH Gate L4 & Ledger promote()!
+    import dataclasses
+
     assert rc0.parent_obs is not None
-    # P0-06: Mutating before_state MUST change Observation.to_dict() digest!
-    mutated_pobs = Observation(
-        ok=rc0.parent_obs.ok,
-        return_value=rc0.parent_obs.return_value,
-        error_type=rc0.parent_obs.error_type,
-        error_message=rc0.parent_obs.error_message,
-        normalized_state=rc0.parent_obs.normalized_state,
-        state_digest=rc0.parent_obs.state_digest,
-        mutated_tables=rc0.parent_obs.mutated_tables,
+    mutated_pobs = dataclasses.replace(
+        rc0.parent_obs,
         before_state={"accounts": [{"account_id": "tampered", "balance_cents": 1}]},
-        before_state_digest=rc0.parent_obs.before_state_digest,
-        schema_digest=rc0.parent_obs.schema_digest,
     )
     assert canonical_digest(mutated_pobs.to_dict(), type_tag="ParentObservation") != rc0.parent_obs_digest
+
+    # Contradictory parent_obs (parent_passed=True, valid parent_obs_digest, but wrong return_value) -> Gate L4 & Ledger BOTH reject!
+    contradictory_pobs = dataclasses.replace(
+        rc0.parent_obs,
+        return_value={"status": "contradictory_parent_return"},
+    )
+    contradictory_pobs_digest = canonical_digest(
+        contradictory_pobs.to_dict(), type_tag="ParentObservation"
+    )
+    contradictory_rc = dataclasses.replace(
+        rc0,
+        parent_passed=True,
+        parent_obs=contradictory_pobs,
+        parent_obs_digest=contradictory_pobs_digest,
+    )
+    contradictory_bundle = EvidenceBundle(
+        intent=intent,
+        primary_case=bundle.primary_case,
+        holdout_cases=bundle.holdout_cases,
+        regression_cases=(contradictory_rc,),
+    )
+    contradictory_verdict = ContractVerdict(
+        passed=True,
+        reasons=(),
+        candidate_digest=verdict.candidate_digest,
+        parent_manifest_digest=l0.digest,
+        snapshot_digest=verdict.snapshot_digest,
+        protocol_version=verdict.protocol_version,
+        execution_grant_digest=verdict.execution_grant_digest,
+        idempotency_checked=True,
+        target_manifest_digest=gen1.digest,
+        intent_digest=intent.digest,
+        evidence_digest=contradictory_bundle.digest,
+        regression_digest=contradictory_bundle.regression_digest,
+        holdout_digest=contradictory_bundle.holdout_digest,
+        eco_version=gen1.eco_version,
+        tier_results={"L1": True, "L2": True, "L3": True, "L4": True},
+    )
+    with pytest.raises(VerdictBindingError, match="contradicts parent_passed=True"):
+        l6.promote(
+            PromotionRequest(
+                request_id="p-6-contradictory-pobs",
+                expected_epoch=1,
+                parent_manifest_digest=l0.digest,
+                new_manifest=gen1,
+                verdict=contradictory_verdict,
+                created_at="2026-12-12T00:01:04Z",
+                intent=intent,
+                evidence_bundle=contradictory_bundle,
+            )
+        )
+
+    # Gate L4 check for contradictory parent_obs (using real task map & grant):
+    snap = bundle.primary_case.expected_start
+    params = default_stage0_task_params()
+    _, valid_cand = build_stage0_candidates(params, eco_version="eco-v1")
+    task_p = compile_task_card(
+        task_id="t-pf01",
+        family=TRANSFER_TASK_FAMILY,
+        params=params,
+        initial_snapshot_digest=snap,
+        protocol_version=PROTOCOL_VERSION,
+        seed=1,
+    )
+    holdouts, regs = _build_transfer_holdouts_and_regressions(
+        snapshot_digest=snap, eco_version="eco-v1", entry_tool_id="reconcile_and_transfer"
+    )
+    tasks_map = {
+        task_p.task_id: task_p,
+        **{cid: t for cid, t, _ in holdouts},
+        **{cid: t for cid, t, _, _ in regs},
+    }
+    grant = ExecutionGrant(
+        backend=SandboxBackend.CONSTRAINED_INTERPRETER,
+        allowed_actions=L0_ACTION_NAMES,
+        allowed_write_tables=TRANSFER_ALLOWED_TABLES,
+    )
+    gate_contradict_v = verify_evidence_bundle(
+        bundle=contradictory_bundle,
+        candidate=valid_cand,
+        parent_manifest=l0,
+        target_manifest=gen1,
+        grant=grant,
+        tasks_by_case_id=tasks_map,
+    )
+    assert gate_contradict_v.passed is False
+    assert gate_contradict_v.first_failed_tier == "L4"
+    assert any("regression_parent_obs_contradicts_passed" in r for r in gate_contradict_v.reasons)
 
     # NEW-01: True vs 1 type confusion in return_value MUST be rejected by ledger.promote()!
     bool_obs = Observation(
@@ -1007,47 +1089,9 @@ def test_p001_p002_p004_p006_isolated_corruption_crossbind_and_regression_parent
         )
 
     # P0-01 Gate check: tampering require_idempotency=False while KEEPING valid replay MUST fail Gate L4!
-    seed_db = tmp_path / "proof" / "seed.sqlite3"
-    snap = bundle.primary_case.expected_start
-    params = default_stage0_task_params()
-    _, valid_cand = build_stage0_candidates(params, eco_version="eco-v1")
-    task_p = compile_task_card(
-        task_id="t-pf01",
-        family=TRANSFER_TASK_FAMILY,
-        params=params,
-        initial_snapshot_digest=snap,
-        protocol_version=PROTOCOL_VERSION,
-        seed=1,
-    )
-    holdouts, regs = _build_transfer_holdouts_and_regressions(
-        snapshot_digest=snap, eco_version="eco-v1", entry_tool_id="reconcile_and_transfer"
-    )
-    tasks_map = {
-        task_p.task_id: task_p,
-        **{cid: t for cid, t, _ in holdouts},
-        **{cid: t for cid, t, _, _ in regs},
-    }
-    grant = ExecutionGrant(
-        backend=SandboxBackend.CONSTRAINED_INTERPRETER,
-        allowed_actions=L0_ACTION_NAMES,
-        allowed_write_tables=TRANSFER_ALLOWED_TABLES,
-    )
-    tampered_keep_replay_rc = CaseEvidence(
-        case_id=rc0.case_id,
-        task_digest=rc0.task_digest,
-        actual_start_a=rc0.actual_start_a,
-        actual_start_b=rc0.actual_start_b,
-        expected_start=rc0.expected_start,
-        actual_obs=rc0.actual_obs,
-        expected_obs=rc0.expected_obs,
-        idempotency_obs=rc0.idempotency_obs,  # Valid replay KEPT, flag tampered to False!
-        public_entry_called=rc0.public_entry_called,
-        parent_passed=rc0.parent_passed,
-        candidate_passed=True,
+    tampered_keep_replay_rc = dataclasses.replace(
+        rc0,
         require_idempotency=False,
-        parent_manifest_digest=rc0.parent_manifest_digest,
-        parent_obs_digest=rc0.parent_obs_digest,
-        parent_obs=rc0.parent_obs,
     )
     gate_v = verify_evidence_bundle(
         bundle=EvidenceBundle(
