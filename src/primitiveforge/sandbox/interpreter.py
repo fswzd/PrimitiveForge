@@ -16,6 +16,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+import threading
 from typing import Any, Mapping
 
 from primitiveforge.domain.contracts import (
@@ -53,13 +54,15 @@ class ConflictError(Exception):
     """Raised when a business ID is reused with conflicting intent (PF-04)."""
 
 
+class InsufficientFundsError(Exception):
+    """Raised when payer balance is below requested transfer amount."""
+
+
 def _resolve_template_value(value: Any, bindings: Mapping[str, Any]) -> Any:
     if isinstance(value, str) and value.startswith("$") and not value.startswith("$var."):
         key = value[1:]
         if key in bindings:
             return deep_thaw(bindings[key])
-        if key == "currency":
-            return "USD"
         raise SandboxPolicyError(f"Unbound template parameter '{value}' in composed tool")
     if isinstance(value, Mapping):
         return {str(k): _resolve_template_value(v, bindings) for k, v in value.items()}
@@ -198,12 +201,8 @@ def _count_and_validate_steps(
             raise SandboxPolicyError(
                 f"Step {idx} action '{step.action}' is not in ExecutionGrant.allowed_actions"
             )
-        # P1-06 FIX: Primitive MUST also be present in the active manifest (except negative-test noop).
-        if (
-            manifest_tools is not None
-            and step.action != "fake_settled_noop"
-            and step.action not in manifest_tools
-        ):
+        # P1-06 FIX: Every primitive action MUST be present in the active manifest (zero exemptions).
+        if manifest_tools is not None and step.action not in manifest_tools:
             raise SandboxPolicyError(
                 f"Step {idx} action '{step.action}' is not present in frozen target ToolManifest (P1-06)"
             )
@@ -269,7 +268,7 @@ def run_candidate_isolated(
         "PATH": os.environ.get("PATH", ""),
     }
 
-    payload = json.dumps(
+    payload_bytes = json.dumps(
         {
             "db_path": str(Path(candidate_db_path)),
             "eco_version": grant.eco_version,
@@ -277,19 +276,60 @@ def run_candidate_isolated(
             "steps": [s.to_dict() for s in steps],
         },
         sort_keys=True,
+    ).encode("utf-8")
+
+    # P1-06 FIX: Bounded streaming read (parent NEVER buffers > MAX_OUTPUT_BYTES + 1 in RAM).
+    proc = subprocess.Popen(
+        [sys.executable, "-s", "-m", "primitiveforge.sandbox.interpreter"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=str(work_path),
+        env=minimal_env,
     )
+    timed_out_flag = [False]
+
+    def _on_timeout() -> None:
+        timed_out_flag[0] = True
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+    timer = threading.Timer(grant.timeout_sec, _on_timeout)
+    timer.start()
     try:
-        proc = subprocess.run(
-            [sys.executable, "-s", "-m", "primitiveforge.sandbox.interpreter"],
-            input=payload,
-            text=True,
-            capture_output=True,
-            cwd=str(work_path),
-            env=minimal_env,
-            timeout=grant.timeout_sec,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        try:
+            proc.stdin.write(payload_bytes)
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
+        stdout_chunk = proc.stdout.read(MAX_OUTPUT_BYTES + 1)
+        if len(stdout_chunk) > MAX_OUTPUT_BYTES:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            proc.wait()
+            return {
+                "ok": False,
+                "return_value": None,
+                "error_type": "SandboxOutputLimitError",
+                "error_message": f"Child output exceeded {MAX_OUTPUT_BYTES} bytes",
+                "timed_out": False,
+                "child_pid": None,
+                "visible_env_keys": [],
+                "primitive_calls_used": 0,
+                "write_count": 0,
+                "diagnostic": None,
+            }
+        stderr_chunk = proc.stderr.read(MAX_OUTPUT_BYTES + 1)
+        proc.wait()
+    finally:
+        timer.cancel()
+
+    if timed_out_flag[0]:
         return {
             "ok": False,
             "return_value": None,
@@ -315,7 +355,8 @@ def run_candidate_isolated(
             "ok": False,
             "return_value": None,
             "error_type": "SandboxProcessError",
-            "error_message": proc.stderr.strip() or f"exit={proc.returncode}",
+            "error_message": stderr_chunk.decode("utf-8", errors="replace").strip()
+            or f"exit={proc.returncode}",
             "timed_out": False,
             "child_pid": None,
             "visible_env_keys": [],
@@ -323,20 +364,7 @@ def run_candidate_isolated(
             "write_count": 0,
             "diagnostic": None,
         }
-    if len(proc.stdout.encode("utf-8")) > MAX_OUTPUT_BYTES:
-        return {
-            "ok": False,
-            "return_value": None,
-            "error_type": "SandboxOutputLimitError",
-            "error_message": f"Child output exceeded {MAX_OUTPUT_BYTES} bytes",
-            "timed_out": False,
-            "child_pid": None,
-            "visible_env_keys": [],
-            "primitive_calls_used": 0,
-            "write_count": 0,
-            "diagnostic": None,
-        }
-    return json.loads(proc.stdout)
+    return json.loads(stdout_chunk.decode("utf-8"))
 
 
 # --- Child process bounded stateful runtime (zero arbitrary Python/Shell/raw SQL) ---
@@ -555,7 +583,7 @@ def _act_post_transfer(
 
     balance = int(src[0])
     if balance < amount_cents:
-        raise RuntimeError("InsufficientFunds")
+        raise InsufficientFundsError("InsufficientFunds")
 
     conn.execute(
         "UPDATE accounts SET balance_cents = balance_cents - ? WHERE account_id = ?;",
@@ -818,13 +846,28 @@ def main() -> int:
         last_result = _execute_steps(conn, steps, session_vars, eco_version, max_var_bytes, counter)
         conn.execute("COMMIT;")
         write_count = conn.total_changes - before_changes
-        print(
-            json.dumps(
+        out_str = json.dumps(
+            {
+                "ok": True,
+                "return_value": last_result,
+                "error_type": None,
+                "error_message": None,
+                "timed_out": False,
+                "child_pid": os.getpid(),
+                "visible_env_keys": sorted(os.environ.keys()),
+                "primitive_calls_used": counter[0],
+                "write_count": write_count,
+                "diagnostic": None,
+            },
+            sort_keys=True,
+        )
+        if len(out_str.encode("utf-8")) > MAX_OUTPUT_BYTES:
+            out_str = json.dumps(
                 {
-                    "ok": True,
-                    "return_value": last_result,
-                    "error_type": None,
-                    "error_message": None,
+                    "ok": False,
+                    "return_value": None,
+                    "error_type": "SandboxOutputLimitError",
+                    "error_message": f"Child serialized output exceeded {MAX_OUTPUT_BYTES} bytes",
                     "timed_out": False,
                     "child_pid": os.getpid(),
                     "visible_env_keys": sorted(os.environ.keys()),
@@ -834,7 +877,7 @@ def main() -> int:
                 },
                 sort_keys=True,
             )
-        )
+        print(out_str)
         return 0
     except Exception as exc:
         if conn.in_transaction:

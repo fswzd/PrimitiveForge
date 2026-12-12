@@ -13,17 +13,22 @@ from primitiveforge.cli import (
     evaluate_target_manifest_four_tier,
 )
 from primitiveforge.domain.contracts import (
+    CaseEvidence,
     ContractVerdict,
     EvaluationIntent,
     EvidenceBundle,
     ExecutionGrant,
+    Observation,
     PromotionRequest,
     SandboxBackend,
     ToolManifest,
+    canonical_json,
 )
+from primitiveforge.gate.verify import verify_evidence_bundle
 from primitiveforge.ledger.sqlite import (
     EpochMismatchError,
     IdempotencyConflictError,
+    LedgerError,
     RollbackTargetError,
     SqliteLedger,
     VerdictBindingError,
@@ -323,35 +328,299 @@ def test_pf02_release_atomicity_and_rejects_rollback_to_verdict_or_orphan_or_cor
     with pytest.raises(EpochMismatchError):
         ledger.promote(req)
 
-    # P0-02 negative 4: Corrupted historical verdict BLOB for gen1 -> MUST BE REJECTED!
-    conn = sqlite3.connect(db)
-    conn.execute("UPDATE blobs SET payload = ? WHERE digest = ?;", (b'{"tampered": true}', verdict.digest))
-    conn.commit()
-    conn.close()
-    with pytest.raises(RollbackTargetError):
-        ledger.rollback(
-            "rb-corrupt-verdict",
-            expected_epoch=3,
-            target_manifest_digest=gen1.digest,
-            created_at="t",
-            required_eco_version="eco-v1",
-        )
-
-    # PF-02 negative 5: Corrupted manifest BLOB bytes in SQLite -> MUST BE REJECTED!
-    conn = sqlite3.connect(db)
-    conn.execute("UPDATE blobs SET payload = ? WHERE digest = ?;", (b"{corrupt", gen1.digest))
-    conn.commit()
-    conn.close()
-    with pytest.raises(RollbackTargetError):
-        ledger.rollback(
-            "rb-corrupt",
-            expected_epoch=3,
-            target_manifest_digest=gen1.digest,
-            created_at="t",
-            required_eco_version="eco-v1",
-        )
-
     # Active pointer must still safely load L0 at epoch 3.
     reopened = SqliteLedger(db)
     ep, active = reopened.get_active_state()
     assert ep == 3 and active.digest == l0.digest
+
+
+def test_p001_p002_p004_p006_isolated_corruption_crossbind_and_regression_parent_checks(
+    tmp_path: Path,
+) -> None:
+    l0, gen1, intent, bundle, verdict = _build_valid_gen1_proof(tmp_path / "proof")
+
+    # 1. P0-01: Regression case with write_count=7 on idempotency replay MUST be rejected by ledger.promote()!
+    bad_reg_dir = tmp_path / "p001_reg_write"
+    bad_reg_dir.mkdir()
+    l_reg = SqliteLedger(bad_reg_dir / "ledger.sqlite3")
+    l_reg.initialize_l0(l0, created_at="2026-12-12T00:00:00Z")
+    rc0 = bundle.regression_cases[0]
+    assert rc0.idempotency_obs is not None
+    dirty_idem = Observation(
+        ok=rc0.idempotency_obs.ok,
+        return_value=rc0.idempotency_obs.return_value,
+        error_type=rc0.idempotency_obs.error_type,
+        error_message=rc0.idempotency_obs.error_message,
+        normalized_state=rc0.idempotency_obs.normalized_state,
+        state_digest=rc0.idempotency_obs.state_digest,
+        mutated_tables=(),
+        before_state=rc0.idempotency_obs.before_state,
+        before_state_digest=rc0.idempotency_obs.before_state_digest,
+        schema_digest=rc0.idempotency_obs.schema_digest,
+        write_count=7,
+    )
+    bad_rc = CaseEvidence(
+        case_id=rc0.case_id,
+        task_digest=rc0.task_digest,
+        actual_start_a=rc0.actual_start_a,
+        actual_start_b=rc0.actual_start_b,
+        expected_start=rc0.expected_start,
+        actual_obs=rc0.actual_obs,
+        expected_obs=rc0.expected_obs,
+        idempotency_obs=dirty_idem,
+        public_entry_called=rc0.public_entry_called,
+        parent_passed=rc0.parent_passed,
+        candidate_passed=True,
+        require_idempotency=True,
+        parent_manifest_digest=rc0.parent_manifest_digest,
+        parent_obs_digest=rc0.parent_obs_digest,
+    )
+    bad_reg_bundle = EvidenceBundle(
+        intent=intent,
+        primary_case=bundle.primary_case,
+        holdout_cases=bundle.holdout_cases,
+        regression_cases=(bad_rc,),
+    )
+    bad_reg_verdict = ContractVerdict(
+        passed=True,
+        reasons=(),
+        candidate_digest=verdict.candidate_digest,
+        parent_manifest_digest=l0.digest,
+        snapshot_digest=verdict.snapshot_digest,
+        protocol_version=verdict.protocol_version,
+        execution_grant_digest=verdict.execution_grant_digest,
+        idempotency_checked=True,
+        target_manifest_digest=gen1.digest,
+        intent_digest=intent.digest,
+        evidence_digest=bad_reg_bundle.digest,
+        regression_digest=bad_reg_bundle.regression_digest,
+        holdout_digest=bad_reg_bundle.holdout_digest,
+        eco_version=gen1.eco_version,
+        tier_results={"L1": True, "L2": True, "L3": True, "L4": True},
+    )
+    with pytest.raises(VerdictBindingError, match="Idempotency replay invariants failed"):
+        l_reg.promote(
+            PromotionRequest(
+                request_id="req-p001-reg-wc7",
+                expected_epoch=1,
+                parent_manifest_digest=l0.digest,
+                new_manifest=gen1,
+                verdict=bad_reg_verdict,
+                created_at="2026-12-12T00:01:00Z",
+                intent=intent,
+                evidence_bundle=bad_reg_bundle,
+            )
+        )
+
+    # 2. P0-02 (isolated fixture A): Swapping historical PROMOTE verdict_digest to another valid-digest FAILED verdict -> REJECTED!
+    dir_p002a = tmp_path / "p002_crossbind"
+    dir_p002a.mkdir()
+    db_a = dir_p002a / "ledger.sqlite3"
+    la = SqliteLedger(db_a)
+    la.initialize_l0(l0, created_at="2026-12-12T00:00:00Z")
+    la.promote(
+        PromotionRequest(
+            request_id="p-a",
+            expected_epoch=1,
+            parent_manifest_digest=l0.digest,
+            new_manifest=gen1,
+            verdict=verdict,
+            created_at="2026-12-12T00:01:00Z",
+            intent=intent,
+            evidence_bundle=bundle,
+        )
+    )
+    la.rollback("rb-a", expected_epoch=2, target_manifest_digest=l0.digest, created_at="t", required_eco_version="eco-v1")
+    fake_failed_verdict = ContractVerdict(
+        passed=False,
+        reasons=("forged_fail",),
+        candidate_digest="other",
+        parent_manifest_digest=l0.digest,
+        snapshot_digest=verdict.snapshot_digest,
+        protocol_version=verdict.protocol_version,
+        execution_grant_digest=verdict.execution_grant_digest,
+        target_manifest_digest="other_target",
+        intent_digest="other_intent",
+        evidence_digest="other_ev",
+        eco_version="eco-v1",
+    )
+    fv_raw = canonical_json(fake_failed_verdict.to_dict()).encode("utf-8")
+    conn = sqlite3.connect(db_a)
+    conn.execute(
+        "INSERT OR REPLACE INTO blobs(digest, media_type, payload) VALUES (?, ?, ?);",
+        (fake_failed_verdict.digest, "application/vnd.primitiveforge.verdict+json", sqlite3.Binary(fv_raw)),
+    )
+    conn.execute(
+        "UPDATE release_events SET verdict_digest = ? WHERE request_id = 'p-a';",
+        (fake_failed_verdict.digest,),
+    )
+    conn.commit()
+    conn.close()
+    with pytest.raises(RollbackTargetError, match="cross-binding"):
+        la.rollback("rb-bad-v", expected_epoch=3, target_manifest_digest=gen1.digest, created_at="t", required_eco_version="eco-v1")
+
+    # 3. P0-02 (isolated fixture B): Corrupted manifest BLOB bytes ONLY (uncontaminated by verdict tampering) -> REJECTED!
+    dir_p002b = tmp_path / "p002_manifest_corrupt"
+    dir_p002b.mkdir()
+    db_b = dir_p002b / "ledger.sqlite3"
+    lb = SqliteLedger(db_b)
+    lb.initialize_l0(l0, created_at="2026-12-12T00:00:00Z")
+    lb.promote(
+        PromotionRequest(
+            request_id="p-b",
+            expected_epoch=1,
+            parent_manifest_digest=l0.digest,
+            new_manifest=gen1,
+            verdict=verdict,
+            created_at="2026-12-12T00:01:00Z",
+            intent=intent,
+            evidence_bundle=bundle,
+        )
+    )
+    lb.rollback("rb-b", expected_epoch=2, target_manifest_digest=l0.digest, created_at="t", required_eco_version="eco-v1")
+    conn = sqlite3.connect(db_b)
+    conn.execute("UPDATE blobs SET payload = ? WHERE digest = ?;", (b"{corrupt", gen1.digest))
+    conn.commit()
+    conn.close()
+    with pytest.raises(RollbackTargetError, match="strict manifest decode"):
+        lb.rollback("rb-bad-m", expected_epoch=3, target_manifest_digest=gen1.digest, created_at="t", required_eco_version="eco-v1")
+
+    # 4. P0-04: Overwriting historical Gen-1 BLOB with valid L0 bytes MUST be caught on re-promote AND on get_active_state!
+    dir_p004 = tmp_path / "p004_blob_poison"
+    dir_p004.mkdir()
+    db_4 = dir_p004 / "ledger.sqlite3"
+    l4 = SqliteLedger(db_4)
+    l4.initialize_l0(l0, created_at="2026-12-12T00:00:00Z")
+    l4.promote(
+        PromotionRequest(
+            request_id="p-4-first",
+            expected_epoch=1,
+            parent_manifest_digest=l0.digest,
+            new_manifest=gen1,
+            verdict=verdict,
+            created_at="2026-12-12T00:01:00Z",
+            intent=intent,
+            evidence_bundle=bundle,
+        )
+    )
+    l4.rollback("rb-4", expected_epoch=2, target_manifest_digest=l0.digest, created_at="t", required_eco_version="eco-v1")
+    l0_raw = canonical_json(l0.to_dict()).encode("utf-8")
+    conn = sqlite3.connect(db_4)
+    conn.execute("UPDATE blobs SET payload = ? WHERE digest = ?;", (sqlite3.Binary(l0_raw), gen1.digest))
+    conn.commit()
+    conn.close()
+
+    re_intent = EvaluationIntent(
+        parent_manifest_digest=l0.digest,
+        expected_epoch=3,
+        target_manifest_digest=gen1.digest,
+        public_entry_tool_id=intent.public_entry_tool_id,
+        eco_version=intent.eco_version,
+        protocol_version=intent.protocol_version,
+        execution_grant_digest=intent.execution_grant_digest,
+        required_regression_ids=intent.required_regression_ids,
+        required_holdout_ids=intent.required_holdout_ids,
+        require_idempotency=intent.require_idempotency,
+    )
+    re_bundle = EvidenceBundle(
+        intent=re_intent,
+        primary_case=bundle.primary_case,
+        holdout_cases=bundle.holdout_cases,
+        regression_cases=bundle.regression_cases,
+    )
+    re_verdict = ContractVerdict(
+        passed=True,
+        reasons=(),
+        candidate_digest=verdict.candidate_digest,
+        parent_manifest_digest=l0.digest,
+        snapshot_digest=verdict.snapshot_digest,
+        protocol_version=verdict.protocol_version,
+        execution_grant_digest=verdict.execution_grant_digest,
+        idempotency_checked=True,
+        target_manifest_digest=gen1.digest,
+        intent_digest=re_intent.digest,
+        evidence_digest=re_bundle.digest,
+        regression_digest=re_bundle.regression_digest,
+        holdout_digest=re_bundle.holdout_digest,
+        eco_version=gen1.eco_version,
+        tier_results={"L1": True, "L2": True, "L3": True, "L4": True},
+    )
+    with pytest.raises(LedgerError, match="Existing BLOB corruption"):
+        l4.promote(
+            PromotionRequest(
+                request_id="p-4-repromote",
+                expected_epoch=3,
+                parent_manifest_digest=l0.digest,
+                new_manifest=gen1,
+                verdict=re_verdict,
+                created_at="2026-12-12T00:03:00Z",
+                intent=re_intent,
+                evidence_bundle=re_bundle,
+            )
+        )
+    # Poison active L0 BLOB directly -> get_active_state() MUST reject!
+    gen1_raw = canonical_json(gen1.to_dict()).encode("utf-8")
+    conn = sqlite3.connect(db_4)
+    conn.execute("UPDATE blobs SET payload = ? WHERE digest = ?;", (sqlite3.Binary(gen1_raw), l0.digest))
+    conn.commit()
+    conn.close()
+    with pytest.raises(LedgerError, match="Active manifest BLOB corruption"):
+        l4.get_active_state()
+
+    # 5. P0-06: Regression CaseEvidence with substituted parent_manifest_digest MUST be rejected by ledger.promote()!
+    dir_p006 = tmp_path / "p006_parent_sub"
+    dir_p006.mkdir()
+    l6 = SqliteLedger(dir_p006 / "ledger.sqlite3")
+    l6.initialize_l0(l0, created_at="2026-12-12T00:00:00Z")
+    sub_rc = CaseEvidence(
+        case_id=rc0.case_id,
+        task_digest=rc0.task_digest,
+        actual_start_a=rc0.actual_start_a,
+        actual_start_b=rc0.actual_start_b,
+        expected_start=rc0.expected_start,
+        actual_obs=rc0.actual_obs,
+        expected_obs=rc0.expected_obs,
+        idempotency_obs=rc0.idempotency_obs,
+        public_entry_called=rc0.public_entry_called,
+        parent_passed=rc0.parent_passed,
+        candidate_passed=True,
+        require_idempotency=rc0.require_idempotency,
+        parent_manifest_digest="substituted_fake_parent_digest",
+        parent_obs_digest=rc0.parent_obs_digest,
+    )
+    sub_bundle = EvidenceBundle(
+        intent=intent,
+        primary_case=bundle.primary_case,
+        holdout_cases=bundle.holdout_cases,
+        regression_cases=(sub_rc,),
+    )
+    sub_verdict = ContractVerdict(
+        passed=True,
+        reasons=(),
+        candidate_digest=verdict.candidate_digest,
+        parent_manifest_digest=l0.digest,
+        snapshot_digest=verdict.snapshot_digest,
+        protocol_version=verdict.protocol_version,
+        execution_grant_digest=verdict.execution_grant_digest,
+        idempotency_checked=True,
+        target_manifest_digest=gen1.digest,
+        intent_digest=intent.digest,
+        evidence_digest=sub_bundle.digest,
+        regression_digest=sub_bundle.regression_digest,
+        holdout_digest=sub_bundle.holdout_digest,
+        eco_version=gen1.eco_version,
+        tier_results={"L1": True, "L2": True, "L3": True, "L4": True},
+    )
+    with pytest.raises(VerdictBindingError, match="parent_manifest_digest mismatch"):
+        l6.promote(
+            PromotionRequest(
+                request_id="p-6-sub",
+                expected_epoch=1,
+                parent_manifest_digest=l0.digest,
+                new_manifest=gen1,
+                verdict=sub_verdict,
+                created_at="2026-12-12T00:01:00Z",
+                intent=intent,
+                evidence_bundle=sub_bundle,
+            )
+        )

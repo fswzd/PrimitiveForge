@@ -153,10 +153,10 @@ def _is_forbidden_dynamic_attr(node: ast.Attribute) -> bool:
 def _detect_dynamic_bypasses(tree: ast.AST, label: str) -> list[str]:
     violations: list[str] = []
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Name) and node.func.id in FORBIDDEN_DYNAMIC_CALLS:
-                violations.append(f"{label} uses forbidden dynamic call '{node.func.id}'")
-            elif isinstance(node.func, ast.Attribute) and _is_forbidden_dynamic_attr(node.func):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in FORBIDDEN_DYNAMIC_CALLS:
+            violations.append(f"{label} references forbidden dynamic builtin '{node.id}'")
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute) and _is_forbidden_dynamic_attr(node.func):
                 violations.append(f"{label} uses forbidden dynamic attribute call '.{node.func.attr}'")
             elif isinstance(node.func, ast.Name) and node.func.id == "getattr" and len(node.args) >= 2:
                 attr_arg = node.args[1]
@@ -226,6 +226,10 @@ def test_dependency_dag_checker_catches_illegal_relative_root_and_dynamic_bypass
     (fake_src / "world" / "bad.py").write_text(
         'fn = getattr(__builtins__, "__import__")\n', encoding="utf-8"
     )
+    # 6. P1-10: aliased dynamic builtin `f = __import__; f(...)`
+    (fake_src / "world" / "bad_alias.py").write_text(
+        'f = __import__\nf("primitiveforge.ledger")\n', encoding="utf-8"
+    )
 
     violations = audit_dependency_tree(fake_src)
     joined = "\n".join(violations)
@@ -233,7 +237,8 @@ def test_dependency_dag_checker_catches_illegal_relative_root_and_dynamic_bypass
     assert "illegally imports 'ledger'" in joined
     assert "imports forbidden 'importlib'" in joined
     assert "getattr dynamic bypass for '__import__'" in joined
-    assert len(violations) >= 5
+    assert "references forbidden dynamic builtin '__import__'" in joined
+    assert len(violations) >= 6
 
 
 def test_spec_as_architecture_documents_and_all_eleven_adrs_exist() -> None:

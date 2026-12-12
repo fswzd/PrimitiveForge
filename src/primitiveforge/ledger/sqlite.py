@@ -27,6 +27,7 @@ from primitiveforge.domain.contracts import (
     ToolManifest,
     canonical_digest,
     canonical_json,
+    is_approved_business_error,
     parse_strict_json,
 )
 
@@ -158,6 +159,25 @@ class SqliteLedger:
                     conn.execute("ROLLBACK;")
                 raise
 
+    @staticmethod
+    def _put_blob_verified(
+        conn: sqlite3.Connection, digest: str, media_type: str, raw: bytes
+    ) -> None:
+        """Insert BLOB or verify existing BLOB bytes & media_type match identically (P0-04)."""
+        existing = conn.execute(
+            "SELECT media_type, payload FROM blobs WHERE digest = ?;", (digest,)
+        ).fetchone()
+        if existing is not None:
+            if str(existing[0]) != media_type or bytes(existing[1]) != raw:
+                raise LedgerError(
+                    f"Existing BLOB corruption or media_type mismatch for digest {digest} (P0-04)"
+                )
+            return
+        conn.execute(
+            "INSERT INTO blobs(digest, media_type, payload) VALUES (?, ?, ?);",
+            (digest, media_type, sqlite3.Binary(raw)),
+        )
+
     def put_blob(self, payload: dict[str, Any], media_type: str = "application/json") -> str:
         """Store small JSON artifact as content-addressed BLOB and return canonical SHA-256 digest."""
         raw = canonical_json(payload).encode("utf-8")
@@ -165,10 +185,7 @@ class SqliteLedger:
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
-                conn.execute(
-                    "INSERT OR IGNORE INTO blobs(digest, media_type, payload) VALUES (?, ?, ?);",
-                    (digest, media_type, sqlite3.Binary(raw)),
-                )
+                self._put_blob_verified(conn, digest, media_type, raw)
                 conn.execute("COMMIT;")
             except Exception:
                 if conn.in_transaction:
@@ -200,6 +217,7 @@ class SqliteLedger:
                 ).fetchone()
                 if existing is not None:
                     if existing[0] == manifest.digest and existing[1] == 1:
+                        self._put_blob_verified(conn, manifest.digest, MANIFEST_MEDIA_TYPE, raw)
                         conn.execute("COMMIT;")
                         return PromotionReceipt(
                             request_id=request_id,
@@ -210,10 +228,7 @@ class SqliteLedger:
                             replayed_idempotent=True,
                         )
                     raise EpochMismatchError("Ledger already initialized with a different manifest")
-                conn.execute(
-                    "INSERT OR IGNORE INTO blobs(digest, media_type, payload) VALUES (?, ?, ?);",
-                    (manifest.digest, MANIFEST_MEDIA_TYPE, sqlite3.Binary(raw)),
-                )
+                self._put_blob_verified(conn, manifest.digest, MANIFEST_MEDIA_TYPE, raw)
                 conn.execute(
                     "INSERT INTO active_pointer(id, manifest_digest, epoch) VALUES (1, ?, 1);",
                     (manifest.digest,),
@@ -242,11 +257,11 @@ class SqliteLedger:
                 raise
 
     def get_active_state(self) -> tuple[int, ToolManifest]:
-        """Read current epoch and active frozen ToolManifest."""
+        """Read current epoch and active frozen ToolManifest with canonical digest verification (P0-04)."""
         with closing(self._connect()) as conn:
             row = conn.execute(
                 """
-                SELECT p.epoch, b.media_type, b.payload
+                SELECT p.epoch, p.manifest_digest, b.media_type, b.payload
                 FROM active_pointer p
                 JOIN blobs b ON b.digest = p.manifest_digest
                 WHERE p.id = 1;
@@ -254,10 +269,19 @@ class SqliteLedger:
             ).fetchone()
         if row is None:
             raise LedgerError("Active manifest pointer is not initialized")
-        if str(row[1]) != MANIFEST_MEDIA_TYPE:
-            raise LedgerError(f"Active pointer references non-manifest blob: {row[1]}")
-        epoch = int(row[0])
-        manifest = ToolManifest.from_dict(parse_strict_json(bytes(row[2]).decode("utf-8")))
+        epoch, ptr_digest, media_type, raw_payload = int(row[0]), str(row[1]), str(row[2]), bytes(row[3])
+        if media_type != MANIFEST_MEDIA_TYPE:
+            raise LedgerError(f"Active pointer references non-manifest blob: {media_type}")
+        try:
+            decoded = parse_strict_json(raw_payload.decode("utf-8"))
+            manifest = ToolManifest.from_dict(decoded)
+        except (ValueError, KeyError, TypeError, DomainValidationError) as exc:
+            raise LedgerError(f"Active manifest BLOB failed strict decode: {exc}") from exc
+        expected_raw = canonical_json(manifest.to_dict()).encode("utf-8")
+        if raw_payload != expected_raw or manifest.digest != ptr_digest:
+            raise LedgerError(
+                f"Active manifest BLOB corruption detected: expected {ptr_digest}, got {manifest.digest} (P0-04)"
+            )
         return epoch, manifest
 
     def promote(self, req: PromotionRequest) -> PromotionReceipt:
@@ -368,40 +392,63 @@ class SqliteLedger:
                     raise VerdictBindingError("Primary evidence did not invoke target public entrypoint")
 
                 for case in (bundle.primary_case, *bundle.holdout_cases, *bundle.regression_cases):
-                    if case.actual_start_a != case.expected_start or case.actual_start_b != case.expected_start:
+                    if not case.expected_start:
+                        raise VerdictBindingError(f"Case '{case.case_id}' missing expected_start")
+                    if (
+                        case.actual_start_a != case.expected_start
+                        or case.actual_start_b != case.expected_start
+                        or case.actual_obs.before_state_digest != case.expected_start
+                        or case.expected_obs.before_state_digest != case.expected_start
+                    ):
                         raise VerdictBindingError(f"Initial snapshot mismatch in case '{case.case_id}'")
                     if case.actual_obs.timed_out or case.expected_obs.timed_out:
                         raise VerdictBindingError(f"Timed out observation in case '{case.case_id}'")
                     if (
-                        case.actual_obs.error_type in INFRA_ERROR_TYPES
-                        or case.expected_obs.error_type in INFRA_ERROR_TYPES
+                        not is_approved_business_error(case.actual_obs.error_type)
+                        or not is_approved_business_error(case.expected_obs.error_type)
                     ):
-                        raise VerdictBindingError(f"Infrastructure error in case '{case.case_id}'")
+                        raise VerdictBindingError(
+                            f"Unapproved/infrastructure error in case '{case.case_id}': "
+                            f"actual={case.actual_obs.error_type}, expected={case.expected_obs.error_type}"
+                        )
                     if case.actual_obs.ok != case.expected_obs.ok:
                         raise VerdictBindingError(f"ok mismatch in case '{case.case_id}'")
+                    if case.actual_obs.error_type != case.expected_obs.error_type:
+                        raise VerdictBindingError(f"error_type mismatch in case '{case.case_id}'")
                     if case.actual_obs.state_digest != case.expected_obs.state_digest:
                         raise VerdictBindingError(f"State digest mismatch in case '{case.case_id}'")
                     if case.candidate_passed is not True:
                         raise VerdictBindingError(f"Case '{case.case_id}' did not pass candidate verification")
+
+                    # P0-01 + P1-03 FIX: Verify idempotency replay invariants on primary, holdout, AND regression!
+                    must_have_idem = case.require_idempotency or (
+                        case is bundle.primary_case and req.intent.require_idempotency
+                    )
+                    if must_have_idem and case.idempotency_obs is None:
+                        raise VerdictBindingError(
+                            f"Case '{case.case_id}' missing mandatory idempotency replay evidence"
+                        )
+                    if case.idempotency_obs is not None:
+                        idem = case.idempotency_obs
+                        if (
+                            idem.timed_out
+                            or not is_approved_business_error(idem.error_type)
+                            or idem.ok != case.actual_obs.ok
+                            or idem.error_type != case.actual_obs.error_type
+                            or idem.before_state_digest != case.actual_obs.state_digest
+                            or idem.state_digest != case.actual_obs.state_digest
+                            or idem.mutated_tables
+                            or idem.write_count != 0
+                        ):
+                            raise VerdictBindingError(
+                                f"Idempotency replay invariants failed on case '{case.case_id}'"
+                            )
 
                 for rc in bundle.regression_cases:
                     if rc.parent_passed is None:
                         raise VerdictBindingError(f"Regression case '{rc.case_id}' missing parent_passed evidence")
                     if rc.parent_passed is True and rc.candidate_passed is False:
                         raise VerdictBindingError(f"Protected pass->fail regression on '{rc.case_id}'")
-
-                if req.intent.require_idempotency:
-                    idem = bundle.primary_case.idempotency_obs
-                    if idem is None:
-                        raise VerdictBindingError("Missing mandatory primary idempotency replay evidence")
-                    if (
-                        idem.timed_out
-                        or idem.ok != bundle.primary_case.actual_obs.ok
-                        or idem.state_digest != bundle.primary_case.actual_obs.state_digest
-                        or idem.mutated_tables
-                        or idem.write_count != 0
-                    ):
-                        raise VerdictBindingError("Primary idempotency replay evidence failed invariants")
 
                 manifest_raw = canonical_json(req.new_manifest.to_dict()).encode("utf-8")
                 verdict_raw = canonical_json(req.verdict.to_dict()).encode("utf-8")
@@ -417,15 +464,50 @@ class SqliteLedger:
                     )
 
                 cur_blob = conn.execute(
-                    "SELECT payload FROM blobs WHERE digest = ?;", (current_digest,)
+                    "SELECT media_type, payload FROM blobs WHERE digest = ?;", (current_digest,)
                 ).fetchone()
-                cur_manifest = ToolManifest.from_dict(
-                    parse_strict_json(bytes(cur_blob[0]).decode("utf-8"))
-                )
+                if cur_blob is None or str(cur_blob[0]) != MANIFEST_MEDIA_TYPE:
+                    raise LedgerError("Active parent manifest BLOB missing or invalid media_type (P0-04)")
+                cur_raw = bytes(cur_blob[1])
+                cur_manifest = ToolManifest.from_dict(parse_strict_json(cur_raw.decode("utf-8")))
+                if (
+                    cur_raw != canonical_json(cur_manifest.to_dict()).encode("utf-8")
+                    or cur_manifest.digest != current_digest
+                ):
+                    raise LedgerError("Active parent manifest BLOB corruption detected (P0-04)")
+
                 if req.new_manifest.generation != cur_manifest.generation + 1:
                     raise VerdictBindingError(
                         f"Expected generation {cur_manifest.generation + 1}, got {req.new_manifest.generation}"
                     )
+
+                # P0-06 FIX: Strictly bind actual regression parent manifest digest (same-eco vs cross-eco migration).
+                if cur_manifest.eco_version == req.new_manifest.eco_version:
+                    if req.intent.migration_baseline_manifest_digest:
+                        raise VerdictBindingError(
+                            "Same-ecosystem promotion cannot set migration_baseline_manifest_digest (P0-06)"
+                        )
+                    expected_reg_parent = req.parent_manifest_digest
+                else:
+                    if (
+                        not req.intent.migration_baseline_manifest_digest
+                        or req.intent.migration_baseline_manifest_digest == expected_target_digest
+                    ):
+                        raise VerdictBindingError(
+                            "Cross-ecosystem migration requires explicit migration_baseline_manifest_digest (P0-06)"
+                        )
+                    expected_reg_parent = req.intent.migration_baseline_manifest_digest
+
+                for rc in bundle.regression_cases:
+                    if rc.parent_manifest_digest != expected_reg_parent:
+                        raise VerdictBindingError(
+                            f"Regression case '{rc.case_id}' parent_manifest_digest mismatch (P0-06)"
+                        )
+                    if not rc.parent_obs_digest:
+                        raise VerdictBindingError(
+                            f"Regression case '{rc.case_id}' missing parent_obs_digest (P0-06)"
+                        )
+
                 # P0-01 FIX: Prevent silently dropping protected L0 / contracted tools!
                 allowed_removals = set(req.intent.allowed_removals)
                 for old_tool in cur_manifest.tools:
@@ -439,18 +521,9 @@ class SqliteLedger:
                         )
 
                 next_epoch = current_epoch + 1
-                conn.execute(
-                    "INSERT OR IGNORE INTO blobs(digest, media_type, payload) VALUES (?, ?, ?);",
-                    (expected_target_digest, MANIFEST_MEDIA_TYPE, sqlite3.Binary(manifest_raw)),
-                )
-                conn.execute(
-                    "INSERT OR IGNORE INTO blobs(digest, media_type, payload) VALUES (?, ?, ?);",
-                    (req.verdict.digest, VERDICT_MEDIA_TYPE, sqlite3.Binary(verdict_raw)),
-                )
-                conn.execute(
-                    "INSERT OR IGNORE INTO blobs(digest, media_type, payload) VALUES (?, ?, ?);",
-                    (expected_evidence_digest, EVIDENCE_MEDIA_TYPE, sqlite3.Binary(evidence_raw)),
-                )
+                self._put_blob_verified(conn, expected_target_digest, MANIFEST_MEDIA_TYPE, manifest_raw)
+                self._put_blob_verified(conn, req.verdict.digest, VERDICT_MEDIA_TYPE, verdict_raw)
+                self._put_blob_verified(conn, expected_evidence_digest, EVIDENCE_MEDIA_TYPE, evidence_raw)
                 conn.execute(
                     "UPDATE active_pointer SET manifest_digest = ?, epoch = ? WHERE id = 1;",
                     (expected_target_digest, next_epoch),
@@ -600,6 +673,20 @@ class SqliteLedger:
                         or e_bytes != canonical_json(e_decoded).encode("utf-8")
                     ):
                         raise RollbackTargetError("Historical evidence BLOB digest or canonical bytes corrupted")
+                    # P0-02 FIX: Verify verdict/evidence cross-bindings and target ownership!
+                    if (
+                        v_decoded.get("passed") is not True
+                        or str(v_decoded.get("target_manifest_digest", "")) != target_manifest_digest
+                        or str(v_decoded.get("evidence_digest", "")) != str(e_dig)
+                        or str(v_decoded.get("intent_digest", "")) != str(e_decoded.get("intent_digest", ""))
+                    ):
+                        raise RollbackTargetError(
+                            "Historical verdict/evidence cross-binding or target ownership mismatch (P0-02)"
+                        )
+                    if str(v_decoded.get("eco_version", "")) != required_eco_version:
+                        raise RollbackTargetError(
+                            "Historical verdict eco_version mismatch with required_eco_version (P0-02)"
+                        )
 
                 blob_row = conn.execute(
                     "SELECT media_type, payload FROM blobs WHERE digest = ?;",
@@ -848,6 +935,10 @@ class SqliteLedger:
             raise BudgetTransitionError(
                 f"RELEASED cannot carry non-zero actual_microusd={actual_microusd} (P0-03)"
             )
+        if status == ReservationStatus.UNKNOWN_HOLD and actual_microusd != 0:
+            raise BudgetTransitionError(
+                f"UNKNOWN_HOLD cannot carry non-zero actual_microusd={actual_microusd} (P0-05)"
+            )
 
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE;")
@@ -893,14 +984,26 @@ class SqliteLedger:
                         f"Reservation '{reservation_id}' already finalized as {current_status.value}"
                     )
 
-                # P0-03 FIX: DISPATCHED / UNKNOWN_HOLD cannot be released without verified zero-charge proof!
-                if status == ReservationStatus.RELEASED and current_status in (
+                # P0-05 FIX: Enforce strict budget state transition matrix!
+                if current_status == ReservationStatus.RESERVED and status != ReservationStatus.RELEASED:
+                    raise BudgetTransitionError(
+                        f"Cannot transition RESERVED -> {status.value} without acquire_dispatch() (P0-05)"
+                    )
+
+                # P0-03 + P0-05 FIX: Dispatched / UnknownHold zero-cost finalization (RELEASED or SETTLED(0))
+                # requires an auditable provider zero_charge_proof_id!
+                is_zero_cost_finalization = (
+                    status == ReservationStatus.RELEASED
+                    or (status == ReservationStatus.SETTLED and actual_microusd == 0)
+                )
+                if is_zero_cost_finalization and current_status in (
                     ReservationStatus.DISPATCHED,
                     ReservationStatus.UNKNOWN_HOLD,
                 ):
                     if not zero_charge_proof_id or not zero_charge_proof_id.strip():
                         raise BudgetTransitionError(
-                            f"Cannot release {current_status.value} reservation without zero_charge_proof_id (P0-03)"
+                            f"Cannot finalize {current_status.value} -> {status.value}(actual=0) "
+                            f"without zero_charge_proof_id (P0-03/P0-05)"
                         )
 
                 final_settled = actual_microusd if status == ReservationStatus.SETTLED else 0

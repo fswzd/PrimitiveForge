@@ -116,6 +116,56 @@ def test_pf06_rejects_initial_snapshot_tampering_before_execution(tmp_path: Path
     assert verdict.passed is False
     assert any("infra_error" in r or "initial_snapshot_mismatch" in r for r in verdict.reasons)
 
+    # P1-04: Missing before_state_digest & dual OperationalError MUST BOTH fail closed!
+    from primitiveforge.domain.contracts import Observation
+    from primitiveforge.gate.verify import verify_candidate
+
+    missing_start_obs = Observation(
+        ok=True,
+        return_value={"status": "settled"},
+        error_type=None,
+        error_message=None,
+        normalized_state={},
+        state_digest="same",
+        mutated_tables=(),
+        before_state={},
+        before_state_digest="",
+    )
+    v_missing = verify_candidate(
+        candidate=plan,
+        parent_manifest=manifest,
+        task=task,
+        grant=grant,
+        actual=missing_start_obs,
+        expected=missing_start_obs,
+        idempotency_replay=missing_start_obs,
+    )
+    assert v_missing.passed is False
+    assert "actual_initial_snapshot_mismatch" in v_missing.reasons
+
+    op_err_obs = Observation(
+        ok=False,
+        return_value=None,
+        error_type="OperationalError",
+        error_message="database is locked",
+        normalized_state={},
+        state_digest=snap_digest,
+        mutated_tables=(),
+        before_state={"accounts": []},
+        before_state_digest=snap_digest,
+    )
+    v_op_err = verify_candidate(
+        candidate=plan,
+        parent_manifest=manifest,
+        task=task,
+        grant=grant,
+        actual=op_err_obs,
+        expected=op_err_obs,
+        idempotency_replay=op_err_obs,
+    )
+    assert v_op_err.passed is False
+    assert any("infra_error" in r for r in v_op_err.reasons)
+
 
 def test_p106_blocks_action_missing_from_manifest_unbound_var_and_deep_if_nesting(
     tmp_path: Path,
@@ -145,7 +195,21 @@ def test_p106_blocks_action_missing_from_manifest_unbound_var_and_deep_if_nestin
     with pytest.raises(SandboxPolicyError):
         run_candidate_isolated(plan_using_removed, stripped_manifest, grant, seed_db, tmp_path / "m1")
 
-    # 2. Unbound $placeholder inside composed tool -> fails closed!
+    # 1b. P1-06: Even fake_settled_noop MUST be rejected when absent from manifest.tools (zero exemptions)!
+    grant_with_noop = ExecutionGrant(
+        backend=SandboxBackend.CONSTRAINED_INTERPRETER,
+        allowed_actions=(*L0_ACTION_NAMES, "fake_settled_noop"),
+        allowed_write_tables=TRANSFER_ALLOWED_TABLES,
+    )
+    noop_plan = CandidatePlan(
+        candidate_id="cand-unregistered-noop",
+        action_kind=ToolActionKind.COMPOSE_WRAP,
+        steps=(PlanStep(op="call", action="fake_settled_noop", args={"transfer_id": "t1"}),),
+    )
+    with pytest.raises(SandboxPolicyError, match="not present in frozen target ToolManifest"):
+        run_candidate_isolated(noop_plan, l0, grant_with_noop, seed_db, tmp_path / "m1b")
+
+    # 2. Unbound $placeholder (including $currency — zero silent defaults!) -> SandboxPolicyError!
     from primitiveforge.domain.contracts import ToolSpec
 
     bad_var_tool = ToolSpec(
@@ -158,7 +222,7 @@ def test_p106_blocks_action_missing_from_manifest_unbound_var_and_deep_if_nestin
         schema={"type": "object"},
         allowed_tables=("accounts",),
         composed_steps=(
-            PlanStep(op="call", action="get_account_balance", args={"account_id": "$nonexistent_param"}),
+            PlanStep(op="call", action="get_fx_rate", args={"currency": "$currency"}),
         ),
     )
     manifest_bad_var = type(l0)(
@@ -193,6 +257,39 @@ def test_p106_blocks_action_missing_from_manifest_unbound_var_and_deep_if_nestin
     )
     with pytest.raises(SandboxPolicyError):
         run_candidate_isolated(deep_plan, l0, grant, seed_db, tmp_path / "m3")
+
+    # 4. P1-06: Oversized serialized return value exceeding MAX_OUTPUT_BYTES fails closed cleanly!
+    noop_tool = ToolSpec(
+        tool_id="fake_settled_noop",
+        version="0.1.0",
+        action_kind=ToolActionKind.COMPOSE_WRAP,
+        description="Oversized output test",
+        applicable_when="test",
+        exclude_when="never",
+        schema={"type": "object"},
+        allowed_tables=TRANSFER_ALLOWED_TABLES,
+    )
+    manifest_noop = type(l0)(
+        generation=1,
+        parent_digest=l0.digest,
+        router_slots=8,
+        protocol_version=PROTOCOL_VERSION,
+        tools=(*l0.tools, noop_tool),
+    )
+    huge_plan = CandidatePlan(
+        candidate_id="cand-huge-stdout",
+        action_kind=ToolActionKind.COMPOSE_WRAP,
+        steps=(
+            PlanStep(
+                op="call",
+                action="fake_settled_noop",
+                args={"transfer_id": "X" * 70_000, "amount_cents": 1},
+            ),
+        ),
+    )
+    huge_res = run_candidate_isolated(huge_plan, manifest_noop, grant_with_noop, seed_db, tmp_path / "m4")
+    assert huge_res["ok"] is False
+    assert huge_res["error_type"] == "SandboxOutputLimitError"
 
 
 def test_sandbox_fails_closed_on_forbidden_actions_network_or_unverified_docker(

@@ -20,6 +20,10 @@ class ConflictError(Exception):
     """Raised when an existing business ID is reused with conflicting intent."""
 
 
+class InsufficientFundsError(Exception):
+    """Raised when payer balance (after pending refunds) is below requested transfer amount."""
+
+
 def _parse_transfer_amount(params: dict[str, Any], eco_version: str) -> tuple[int, str]:
     if eco_version == "eco-v2":
         money = params.get("money")
@@ -135,7 +139,7 @@ def _execute_transfer_with_refund_reconcile(
             ).fetchone()[0]
         )
         if src_balance < amount_cents:
-            raise RuntimeError("InsufficientFunds")
+            raise InsufficientFundsError("InsufficientFunds")
 
         conn.execute(
             "UPDATE accounts SET balance_cents = balance_cents - ? WHERE account_id = ?;",

@@ -173,32 +173,46 @@ def test_p108_p109_2edge_swap_chain_cutoff_filter_and_full_path_unknown_combo() 
             ok=False, error_code="INSUFFICIENT_FUNDS",
             timestamp="2026-12-11T09:01:01Z",
         ),
-        # Future trace AFTER cutoff -> MUST be filtered out!
+        # Future trace AFTER cutoff by +500ms -> MUST be filtered out via parsed UTC datetime (P1-09)!
         TraceStep(
-            run_id="r_future", seq=1, split="dev", eco_version="eco-v1",
+            run_id="r_future_ms", seq=1, split="dev", eco_version="eco-v1",
             tool_id="list_open_orders", tool_version="1.0.0",
             input_refs=(), output_refs=("f1",), read_keys=(), write_keys=(),
-            ok=True, timestamp="2026-12-20T00:00:00Z",
+            ok=True, timestamp="2026-12-12T00:00:00.500Z",
         ),
         TraceStep(
-            run_id="r_future", seq=2, split="dev", eco_version="eco-v1",
+            run_id="r_future_ms", seq=2, split="dev", eco_version="eco-v1",
             tool_id="get_fx_rate", tool_version="1.0.0",
             input_refs=("f1",), output_refs=(), read_keys=(), write_keys=(),
-            ok=False, timestamp="2026-12-20T00:00:01Z",
+            ok=False, timestamp="2026-12-12T00:00:00.501Z",
+        ),
+        # Empty timestamp with non-empty cutoff -> MUST fail closed (P1-09)!
+        TraceStep(
+            run_id="r_empty_ts", seq=1, split="dev", eco_version="eco-v1",
+            tool_id="get_fx_rate", tool_version="1.0.0",
+            input_refs=(), output_refs=("e1",), read_keys=(), write_keys=(),
+            ok=True, timestamp="",
+        ),
+        TraceStep(
+            run_id="r_empty_ts", seq=2, split="dev", eco_version="eco-v1",
+            tool_id="post_merchant_settlement", tool_version="1.0.0",
+            input_refs=("e1",), output_refs=(), read_keys=(), write_keys=(),
+            ok=False, timestamp="",
         ),
     )
 
     graph = build_graph_view(chain_traces, l0, cutoff="2026-12-12T00:00:00Z")
     data_edges = [(e.src_tool, e.dst_tool) for e in graph.edges if e.edge_kind == EdgeKind.DATA]
-    # Future edge (list_open_orders -> get_fx_rate) MUST be excluded by cutoff!
+    # Both +500ms future edge AND empty-timestamp edge MUST be excluded by cutoff!
     assert ("list_open_orders", "get_fx_rate") not in data_edges
+    assert ("get_fx_rate", "post_merchant_settlement") not in data_edges
     assert set(data_edges) == {
         ("get_account_balance", "settle_pending_refunds"),
         ("settle_pending_refunds", "post_transfer"),
     }
 
     # P1-08: On 2-edge chain A->B, B->C, no simple 2-edge swap exists without self-loop (B->B).
-    # Must preserve BOTH in-degree & out-degree and report identifiable=False!
+    # Must preserve BOTH in-degree & out-degree and report identifiable=False (incl. in propose_gaps)!
     shuffled, swap_ratio, identifiable = shuffle_graph_preserving_degrees(graph, seed=7)
     assert swap_ratio == 0.0 and identifiable is False
     assert Counter(e.dst_tool for e in shuffled.edges if e.edge_kind == EdgeKind.DATA) == Counter(
@@ -206,6 +220,43 @@ def test_p108_p109_2edge_swap_chain_cutoff_filter_and_full_path_unknown_combo() 
     )
     assert Counter(e.src_tool for e in shuffled.edges if e.edge_kind == EdgeKind.DATA) == Counter(
         e.src_tool for e in graph.edges if e.edge_kind == EdgeKind.DATA
+    )
+
+    # P1-08: On 2 DISJOINT swappable edges (A->B, C->D), MUST perform 1 swap (NOT 32 cancelling swaps!)
+    disjoint_traces = (
+        TraceStep(
+            run_id="d1", seq=1, split="dev", eco_version="eco-v1",
+            tool_id="get_account_balance", tool_version="1.0.0",
+            input_refs=(), output_refs=("a1",), read_keys=(), write_keys=(),
+            ok=True, timestamp="2026-12-11T09:00:00Z",
+        ),
+        TraceStep(
+            run_id="d1", seq=2, split="dev", eco_version="eco-v1",
+            tool_id="post_transfer", tool_version="1.0.0",
+            input_refs=("a1",), output_refs=(), read_keys=(), write_keys=(),
+            ok=False, timestamp="2026-12-11T09:00:01Z",
+        ),
+        TraceStep(
+            run_id="d2", seq=1, split="dev", eco_version="eco-v1",
+            tool_id="list_open_orders", tool_version="1.0.0",
+            input_refs=(), output_refs=("c1",), read_keys=(), write_keys=(),
+            ok=True, timestamp="2026-12-11T09:01:00Z",
+        ),
+        TraceStep(
+            run_id="d2", seq=2, split="dev", eco_version="eco-v1",
+            tool_id="get_fx_rate", tool_version="1.0.0",
+            input_refs=("c1",), output_refs=(), read_keys=(), write_keys=(),
+            ok=True, timestamp="2026-12-11T09:01:01Z",
+        ),
+    )
+    disjoint_graph = build_graph_view(disjoint_traces, l0, cutoff="2026-12-12T00:00:00Z")
+    disjoint_shuf, d_ratio, d_ident = shuffle_graph_preserving_degrees(disjoint_graph, seed=42)
+    assert d_ratio == 1.0 and d_ident is True
+    assert Counter(e.dst_tool for e in disjoint_shuf.edges if e.edge_kind == EdgeKind.DATA) == Counter(
+        e.dst_tool for e in disjoint_graph.edges if e.edge_kind == EdgeKind.DATA
+    )
+    assert Counter(e.src_tool for e in disjoint_shuf.edges if e.edge_kind == EdgeKind.DATA) == Counter(
+        e.src_tool for e in disjoint_graph.edges if e.edge_kind == EdgeKind.DATA
     )
 
     # P1-09: Even though A->B and B->C were seen in SEPARATE runs, full path A->B->C was NEVER seen
@@ -222,6 +273,10 @@ def test_p108_p109_2edge_swap_chain_cutoff_filter_and_full_path_unknown_combo() 
             "params": {},
         },
     )
+    shuf_props = propose_gaps(
+        policy="shuffled_graph", graph=graph, traces=chain_traces, feasible_templates=templates, budget=2, seed=7
+    )
+    assert shuf_props and all(p.identifiable is False for p in shuf_props)
     proposals = propose_gaps(
         policy="unknown_combo", graph=graph, traces=chain_traces, feasible_templates=templates, budget=2, seed=42
     )

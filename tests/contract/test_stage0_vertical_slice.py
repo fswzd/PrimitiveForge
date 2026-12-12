@@ -290,6 +290,60 @@ def test_pf04_conflicting_transfer_id_rejected_and_independent_properties_catch_
     assert "property_settlement_summary_recomputation_mismatch" in comm_errors
     assert "property_merchant_balance_delta_mismatch" in comm_errors
 
+    # P1-01 negative 4: Alice's pending refund wrongly credited to Bob (even with matching fake REFUND ledger entry) -> CAUGHT!
+    misdirected_before = {
+        "accounts": [
+            {"account_id": "alice", "balance_cents": 7000},
+            {"account_id": "bob", "balance_cents": 2000},
+        ],
+        "ledger_entries": [],
+        "refund_queue": [
+            {"refund_id": "ref-001", "account_id": "alice", "amount_cents": 2500, "status": "PENDING"}
+        ],
+    }
+    misdirected_after = {
+        "accounts": [
+            {"account_id": "alice", "balance_cents": 500},
+            {"account_id": "bob", "balance_cents": 11000},  # Bob got 6500 transfer + Alice's 2500 refund!
+        ],
+        "ledger_entries": [
+            {
+                "entry_id": "refund-ref-001",
+                "kind": "REFUND",
+                "from_account": "refund_pool",
+                "to_account": "bob",  # Wrong owner!
+                "amount_cents": 2500,
+                "currency": "USD",
+            },
+            {
+                "entry_id": "tx-stage0-001",
+                "kind": "TRANSFER",
+                "from_account": "alice",
+                "to_account": "bob",
+                "amount_cents": 6500,
+                "currency": "USD",
+            },
+        ],
+        "refund_queue": [
+            {"refund_id": "ref-001", "account_id": "alice", "amount_cents": 2500, "status": "SETTLED"}
+        ],
+    }
+    misdirected_obs = Observation(
+        ok=True,
+        return_value={"status": "settled"},
+        error_type=None,
+        error_message=None,
+        normalized_state=misdirected_after,
+        state_digest=canonical_digest(misdirected_after),
+        mutated_tables=("accounts", "ledger_entries", "refund_queue"),
+        before_state=misdirected_before,
+        before_state_digest=canonical_digest(misdirected_before),
+    )
+    md_errors = check_independent_business_properties(t1, misdirected_obs)
+    assert "property_refund_entry_owner_or_amount_mismatch" in md_errors
+    assert "property_account_delta_mismatch:alice" in md_errors
+    assert "property_account_delta_mismatch:bob" in md_errors
+
 
 def test_five_act_mvp_demo_and_html_workbench_generation(tmp_path: Path) -> None:
     html_out = tmp_path / "workbench.html"
@@ -303,6 +357,9 @@ def test_five_act_mvp_demo_and_html_workbench_generation(tmp_path: Path) -> None
     assert report["act4_gate"]["dirty_blocked"] is True
     assert report["act4_gate"]["gen1_tiers"] == {"L1": True, "L2": True, "L3": True, "L4": True}
     assert report["act4_gate"]["gen2_tiers"] == {"L1": True, "L2": True, "L3": True, "L4": True}
+    assert report["act5_drift"]["strong_l0_unseen_passed"] is True
+    assert report["act5_drift"]["evolved_unseen_passed"] is True
+    assert report["act5_drift"]["strong_l0_vs_evolved_c"] == 0
     assert report["act5_drift"]["paired_b"] == 1
     assert report["act5_drift"]["paired_c"] == 0
     assert "reconcile_and_transfer" in report["act5_drift"]["impact"]["blocked_tools"]
@@ -387,7 +444,7 @@ def test_gate_blocks_missing_regression_missing_idempotency_and_pass_to_fail(tmp
         work_root=tmp_path / "work",
     )
 
-    # 1. Missing mandatory idempotency replay rejected.
+    # 1. Missing mandatory idempotency replay rejected (BOTH on passing AND failing tasks: P1-03!).
     no_idem = verify_candidate(
         candidate=valid_cand,
         parent_manifest=l0,
@@ -399,6 +456,29 @@ def test_gate_blocks_missing_regression_missing_idempotency_and_pass_to_fail(tmp
     )
     assert no_idem.passed is False
     assert "missing_mandatory_idempotency_replay" in no_idem.reasons
+
+    fail_obs = Observation(
+        ok=False,
+        return_value=None,
+        error_type="InsufficientFundsError",
+        error_message="InsufficientFunds",
+        normalized_state=actual.before_state,
+        state_digest=snap_digest,
+        mutated_tables=(),
+        before_state=actual.before_state,
+        before_state_digest=snap_digest,
+    )
+    no_idem_fail = verify_candidate(
+        candidate=valid_cand,
+        parent_manifest=l0,
+        task=task,
+        grant=grant,
+        actual=fail_obs,
+        expected=fail_obs,
+        idempotency_replay=None,
+    )
+    assert no_idem_fail.passed is False
+    assert "missing_mandatory_idempotency_replay" in no_idem_fail.reasons
 
     # 2. Empty regression dict rejected.
     empty_reg = verify_candidate(

@@ -23,6 +23,23 @@ class DomainValidationError(ValueError):
     """Raised when a domain contract receives invalid, non-finite, or unsupported data."""
 
 
+ALLOWED_BUSINESS_ERROR_TYPES: frozenset[str] = frozenset(
+    {
+        "InsufficientFundsError",
+        "ConflictError",
+        "InvalidInputError",
+        "EcoSchemaMismatchError",
+        "AccountNotFoundError",
+        "NotFoundError",
+    }
+)
+
+
+def is_approved_business_error(error_type: str | None) -> bool:
+    """Return True iff error_type is None or a strictly allowlisted domain business error."""
+    return error_type is None or error_type in ALLOWED_BUSINESS_ERROR_TYPES
+
+
 class ToolActionKind(str, Enum):
     """Supported executable tool evolution operators (ADR-002)."""
 
@@ -684,6 +701,7 @@ class EvaluationIntent:
     required_holdout_ids: tuple[str, ...]
     require_idempotency: bool = True
     allowed_removals: tuple[str, ...] = ()
+    migration_baseline_manifest_digest: str = ""
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -709,6 +727,7 @@ class EvaluationIntent:
             "required_holdout_ids": list(self.required_holdout_ids),
             "require_idempotency": self.require_idempotency,
             "allowed_removals": list(self.allowed_removals),
+            "migration_baseline_manifest_digest": self.migration_baseline_manifest_digest,
         }
 
     @property
@@ -731,6 +750,9 @@ class CaseEvidence:
     public_entry_called: bool = True
     parent_passed: bool | None = None
     candidate_passed: bool | None = None
+    require_idempotency: bool = False
+    parent_manifest_digest: str = ""
+    parent_obs_digest: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -745,6 +767,9 @@ class CaseEvidence:
             "public_entry_called": self.public_entry_called,
             "parent_passed": self.parent_passed,
             "candidate_passed": self.candidate_passed,
+            "require_idempotency": self.require_idempotency,
+            "parent_manifest_digest": self.parent_manifest_digest,
+            "parent_obs_digest": self.parent_obs_digest,
         }
 
     @property
@@ -1051,6 +1076,7 @@ class GapProposal:
     params: Mapping[str, Any]
     witness_refs: tuple[str, ...] = ()
     is_hypothesis: bool = False
+    identifiable: bool = True
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "path", tuple(str(p) for p in self.path))
@@ -1071,6 +1097,7 @@ class GapProposal:
             "params": deep_thaw(self.params),
             "witness_refs": list(self.witness_refs),
             "is_hypothesis": self.is_hypothesis,
+            "identifiable": self.identifiable,
         }
 
 

@@ -142,6 +142,38 @@ def test_p003_blocks_unproven_or_nonzero_release_from_dispatched_or_unknown_hold
     assert ledger.budget_summary()["remaining_microusd"] == 1_000_000
 
 
+def test_p005_blocks_unknown_hold_nonzero_and_unproven_zero_settled_bypass(tmp_path: Path) -> None:
+    ledger = SqliteLedger(tmp_path / "p005.sqlite3", budget_cap_microusd=100)
+    ledger.reserve_call("r-bypass", "solver", 100, "pricing-v2", "2026-12-12T00:00:00Z")
+
+    # 1. RESERVED -> SETTLED without acquire_dispatch MUST fail!
+    with pytest.raises(BudgetTransitionError):
+        ledger.settle_call("r-bypass", 50, ReservationStatus.SETTLED, "2026-12-12T00:00:01Z")
+
+    assert ledger.acquire_dispatch("r-bypass", "2026-12-12T00:00:02Z") is True
+
+    # 2. DISPATCHED -> UNKNOWN_HOLD with non-zero actual=150 MUST fail!
+    with pytest.raises(BudgetTransitionError):
+        ledger.settle_call("r-bypass", 150, ReservationStatus.UNKNOWN_HOLD, "2026-12-12T00:00:03Z")
+
+    # Valid transition to UNKNOWN_HOLD(0)
+    ledger.settle_call("r-bypass", 0, ReservationStatus.UNKNOWN_HOLD, "2026-12-12T00:00:04Z")
+
+    # 3. UNKNOWN_HOLD -> SETTLED(actual=0) WITHOUT zero_charge_proof_id MUST fail!
+    with pytest.raises(BudgetTransitionError):
+        ledger.settle_call("r-bypass", 0, ReservationStatus.SETTLED, "2026-12-12T00:00:05Z")
+
+    # 4. UNKNOWN_HOLD -> SETTLED(actual=0) WITH auditable proof succeeds cleanly.
+    settled0 = ledger.settle_call(
+        "r-bypass",
+        0,
+        ReservationStatus.SETTLED,
+        "2026-12-12T00:00:06Z",
+        zero_charge_proof_id="provider-zero-bill-proof-99",
+    )
+    assert settled0.status == ReservationStatus.SETTLED and settled0.settled_microusd == 0
+
+
 def test_stage0_blocks_live_transport_even_when_api_keys_exist(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

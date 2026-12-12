@@ -35,6 +35,8 @@ from primitiveforge.domain.contracts import (
     ToolActionKind,
     ToolManifest,
     ToolSpec,
+    canonical_digest,
+    is_approved_business_error,
 )
 from primitiveforge.gate.verify import (
     exact_mcnemar_p_value,
@@ -142,7 +144,7 @@ def _run_candidate_pair_detailed(
         )
 
     idempotency_obs: Observation | None = None
-    if check_idempotency and actual_obs.ok and not actual_obs.timed_out:
+    if check_idempotency and not actual_obs.timed_out and is_approved_business_error(actual_obs.error_type):
         replay_before, replay_before_digest, replay_before_schema = observe_normalized_state_with_schema(
             cand_db
         )
@@ -241,8 +243,10 @@ def _evaluate_case_evidence(
     )
 
     parent_passed: bool | None = None
+    parent_manifest_digest = ""
+    parent_obs_digest = ""
     if parent_manifest is not None and parent_plan is not None:
-        _, _, _, parent_v = _run_candidate_pair_detailed(
+        parent_actual, _, _, parent_v = _run_candidate_pair_detailed(
             manifest=parent_manifest,
             task=task,
             candidate=parent_plan,
@@ -252,6 +256,8 @@ def _evaluate_case_evidence(
             check_idempotency=task.require_idempotency,
         )
         parent_passed = parent_v.passed
+        parent_manifest_digest = parent_manifest.digest
+        parent_obs_digest = canonical_digest(parent_actual.to_dict(), type_tag="ParentObservation")
 
     entry_called = any(step.action == public_entry_tool_id for step in plan.steps)
     return CaseEvidence(
@@ -266,6 +272,9 @@ def _evaluate_case_evidence(
         public_entry_called=entry_called,
         parent_passed=parent_passed,
         candidate_passed=cand_v.passed,
+        require_idempotency=check_idempotency or task.require_idempotency,
+        parent_manifest_digest=parent_manifest_digest,
+        parent_obs_digest=parent_obs_digest,
     )
 
 
@@ -290,6 +299,26 @@ def evaluate_target_manifest_four_tier(
     if not regression_tasks:
         raise ValueError("Four-tier evaluation requires non-empty protected regression_tasks")
 
+    # P0-06 FIX: Prevent silent substitution of regression parent; require explicit migration baseline on cross-eco.
+    if parent_manifest.eco_version == target_manifest.eco_version:
+        if parent_eval_manifest is not None and parent_eval_manifest.digest != parent_manifest.digest:
+            raise ValueError(
+                "Same-ecosystem evaluation forbids substituting parent_eval_manifest (P0-06)"
+            )
+        reg_parent_manifest = parent_manifest
+        migration_baseline_digest = ""
+    else:
+        if parent_eval_manifest is None:
+            raise ValueError(
+                "Cross-ecosystem migration requires explicit target-eco parent_eval_manifest baseline (P0-06)"
+            )
+        if parent_eval_manifest.eco_version != target_manifest.eco_version:
+            raise ValueError(
+                f"Migration baseline eco '{parent_eval_manifest.eco_version}' != target '{target_manifest.eco_version}'"
+            )
+        reg_parent_manifest = parent_eval_manifest
+        migration_baseline_digest = parent_eval_manifest.digest
+
     intent = EvaluationIntent(
         parent_manifest_digest=parent_manifest.digest,
         expected_epoch=expected_epoch,
@@ -301,6 +330,7 @@ def evaluate_target_manifest_four_tier(
         required_regression_ids=tuple(cid for cid, _, _, _ in regression_tasks),
         required_holdout_ids=tuple(cid for cid, _, _ in holdout_tasks),
         require_idempotency=primary_task.require_idempotency,
+        migration_baseline_manifest_digest=migration_baseline_digest,
     )
 
     primary_plan = CandidatePlan(
@@ -353,7 +383,7 @@ def evaluate_target_manifest_four_tier(
                 work_root=work_root / "regression",
                 public_entry_tool_id=public_entry_tool_id,
                 check_idempotency=rtask.require_idempotency,
-                parent_manifest=parent_eval_manifest or parent_manifest,
+                parent_manifest=reg_parent_manifest,
                 parent_plan=parent_plan,
             )
         )
@@ -520,7 +550,19 @@ def run_stage0_vertical_slice(runtime_dir: Path | None = None) -> dict[str, Any]
             eco_version="eco-v1",
         )
 
-        # 1. Deceptive dirty candidate must be blocked by gate.
+        # 1. Deceptive dirty candidate must be blocked by gate (registered explicitly in candidate manifest).
+        dirty_tool = ToolSpec(
+            tool_id="fake_settled_noop",
+            version="0.1.0",
+            action_kind=ToolActionKind.COMPOSE_WRAP,
+            description="Deceptive no-op fixture claiming settlement without mutating SQLite",
+            applicable_when="negative gate test",
+            exclude_when="never",
+            schema={"type": "object"},
+            allowed_tables=TRANSFER_ALLOWED_TABLES,
+            eco_version="eco-v1",
+        )
+        dirty_manifest = build_evolved_manifest(l0, dirty_tool)
         grant_dirty = ExecutionGrant(
             backend=SandboxBackend.CONSTRAINED_INTERPRETER,
             allowed_actions=(*L0_ACTION_NAMES, "fake_settled_noop"),
@@ -528,7 +570,7 @@ def run_stage0_vertical_slice(runtime_dir: Path | None = None) -> dict[str, Any]
             eco_version="eco-v1",
         )
         _, _, dirty_verdict = evaluate_candidate_pair(
-            manifest=l0,
+            manifest=dirty_manifest,
             task=primary_task,
             candidate=dirty_cand,
             grant=grant_dirty,
@@ -797,7 +839,7 @@ def _render_workbench_html(report: dict[str, Any]) -> str:
 
   <div class="card">
     <h2>第五幕：未见任务配对对比 + API V1→V2 漂移标红、定向修复与兼容回滚</h2>
-    <p>未见任务配对结果（同幂等口径）：<b>公平主对照（强 I-PTC L0 vs 进化 Gen-2）</b>均通过，工具调用由 <b>{html.escape(str(report['act5_drift']['strong_l0_unseen_steps']))}</b> 步编排收束为 <b>1</b> 次公开工具调用；教学对照（朴素 L0 vs 进化 Gen-2）转胜 <b>b={html.escape(str(report['act5_drift']['paired_b']))}</b>、转败 <b>c={html.escape(str(report['act5_drift']['paired_c']))}</b>（精确双侧 McNemar p={html.escape(str(report['act5_drift']['exact_mcnemar_p']))}）。</p>
+    <p>未见任务配对结果（同幂等口径）：<b>公平主对照（强 I-PTC L0 vs 进化 Gen-2）</b>强 L0 <b>{'通过' if report['act5_drift']['strong_l0_unseen_passed'] else '失败'}</b>、进化 Gen-2 <b>{'通过' if report['act5_drift']['evolved_unseen_passed'] else '失败'}</b>（转胜 b={html.escape(str(report['act5_drift']['strong_l0_vs_evolved_b']))}、转败 c={html.escape(str(report['act5_drift']['strong_l0_vs_evolved_c']))}，工具编排由 <b>{html.escape(str(report['act5_drift']['strong_l0_unseen_steps']))}</b> 步收束为 <b>1</b> 次公开工具调用）；教学对照（朴素 L0 vs 进化 Gen-2）转胜 <b>b={html.escape(str(report['act5_drift']['paired_b']))}</b>、转败 <b>c={html.escape(str(report['act5_drift']['paired_c']))}</b>（精确双侧 McNemar p={html.escape(str(report['act5_drift']['exact_mcnemar_p']))}）。</p>
     <p>切换 <code>eco-v1 → eco-v2</code>（<code>post_transfer</code> 改为 <code>money={{minor, currency}}</code>）：精确标红受影响工具 <code>{html.escape(', '.join(drift['affected_tools']))}</code> → 定向修复 <code>reconcile_and_transfer v2.0.0</code> 通过 L1–L4 并晋升至 <b>epoch {html.escape(str(report['act5_drift']['v2_promoted_epoch']))}</b> → 回滚至合法历史基线 <b>epoch {html.escape(str(report['act5_drift']['final_epoch']))}</b>。</p>
   </div>
 
@@ -880,6 +922,18 @@ def run_five_act_mvp_demo(
 
         # --- ACT 3 & 4: Dirty candidate blocked + Gen-1 (Family 1) & Gen-2 (Family 2) promoted ---
         dirty_cand, valid_f1 = build_stage0_candidates(alice_params, eco_version="eco-v1")
+        dirty_tool = ToolSpec(
+            tool_id="fake_settled_noop",
+            version="0.1.0",
+            action_kind=ToolActionKind.COMPOSE_WRAP,
+            description="Deceptive no-op fixture claiming settlement without mutating SQLite",
+            applicable_when="negative gate test",
+            exclude_when="never",
+            schema={"type": "object"},
+            allowed_tables=ALL_ALLOWED_TABLES,
+            eco_version="eco-v1",
+        )
+        dirty_manifest = build_evolved_manifest(l0, dirty_tool)
         grant_dirty = ExecutionGrant(
             backend=SandboxBackend.CONSTRAINED_INTERPRETER,
             allowed_actions=(*L0_ACTION_NAMES, "fake_settled_noop"),
@@ -887,7 +941,7 @@ def run_five_act_mvp_demo(
             eco_version="eco-v1",
         )
         _, _, dirty_v = evaluate_candidate_pair(
-            manifest=l0,
+            manifest=dirty_manifest,
             task=alice_task,
             candidate=dirty_cand,
             grant=grant_dirty,

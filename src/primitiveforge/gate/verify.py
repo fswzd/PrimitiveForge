@@ -22,16 +22,10 @@ from primitiveforge.domain.contracts import (
     Observation,
     TaskCard,
     ToolManifest,
+    is_approved_business_error,
 )
 
-INFRA_ERROR_TYPES = frozenset(
-    {
-        "InitialSnapshotMismatchError",
-        "TimeoutExpired",
-        "SandboxProcessError",
-        "ReferenceProcessError",
-    }
-)
+MAX_EXACT_MCNEMAR_N = 100_000
 
 APPROVED_BLIND_SUMMARY_KEYS_V2 = frozenset(
     {
@@ -63,6 +57,8 @@ def exact_mcnemar_p_value(b: int, c: int) -> float:
     if not (_is_nonneg_int(b) and _is_nonneg_int(c)):
         raise ValueError("Flip counts b and c must be non-negative integers")
     n = b + c
+    if n > MAX_EXACT_MCNEMAR_N:
+        raise ValueError(f"Flip count b+c={n} exceeds MAX_EXACT_MCNEMAR_N={MAX_EXACT_MCNEMAR_N}")
     if n == 0:
         return 1.0
     k_max = min(b, c)
@@ -78,7 +74,7 @@ def exact_mcnemar_p_value(b: int, c: int) -> float:
 def validate_blind_disclosure_v2(
     payload: Mapping[str, Any], *, min_stratum_size: int = 5
 ) -> list[str]:
-    """Validate strict recursive allowlist, exact cell reconciliation, and small-stratum privacy (P1-05)."""
+    """Validate strict recursive allowlist, scalar metadata types, cell reconciliation, & privacy (P1-05)."""
     errors: list[str] = []
     keys = set(payload.keys())
     extra = sorted(keys - APPROVED_BLIND_SUMMARY_KEYS_V2)
@@ -89,6 +85,19 @@ def validate_blind_disclosure_v2(
         errors.append(f"Missing required fields in blind disclosure: {missing}")
     if errors:
         return errors
+
+    # P1-05 FIX: Strictly enforce non-empty str types on all 4 metadata fields (blocks nested dict/list leak!).
+    for meta_key in (
+        "schema_version",
+        "eval_split",
+        "frozen_manifest_digest",
+        "baseline_manifest_digest",
+    ):
+        val = payload[meta_key]
+        if not isinstance(val, str) or not val.strip():
+            errors.append(f"Metadata field '{meta_key}' must be a non-empty string")
+    if isinstance(payload["schema_version"], str) and payload["schema_version"] != "pf-blind-v2":
+        errors.append(f"Unsupported schema_version '{payload['schema_version']}' (expected pf-blind-v2)")
 
     for key in (
         "total_tasks",
@@ -193,7 +202,7 @@ def check_independent_business_properties(task: TaskCard, obs: Observation) -> l
     if not before:
         return ["missing_before_state_for_property_check"]
 
-    if obs.error_type in INFRA_ERROR_TYPES or obs.timed_out:
+    if not is_approved_business_error(obs.error_type) or obs.timed_out:
         failures.append(f"property_infra_failure:{obs.error_type or 'timeout'}")
         return failures
 
@@ -276,32 +285,27 @@ def check_independent_business_properties(task: TaskCard, obs: Observation) -> l
                 elif r_after != r_before:
                     failures.append(f"property_unrelated_refund_mutated:{rid}")
 
-        # 3. Newly settled refunds must match REFUND entries 1-to-1 with exact amounts.
+        # 3. Newly settled refunds must match REFUND entries 1-to-1 with exact (account_id, amount_cents) (P1-01).
         newly_settled = [
-            r
+            before_refunds[rid]
             for rid, r in after_refunds.items()
             if before_refunds.get(rid, {}).get("status") == "PENDING" and r["status"] == "SETTLED"
         ]
         if len(refund_entries) != len(newly_settled):
             failures.append("property_refund_entry_count_mismatch")
-        elif sorted(int(r["amount_cents"]) for r in newly_settled) != sorted(
-            int(e["amount_cents"]) for e in refund_entries
+        elif sorted((str(r["account_id"]), int(r["amount_cents"])) for r in newly_settled) != sorted(
+            (str(e["to_account"]), int(e["amount_cents"])) for e in refund_entries
         ):
-            failures.append("property_refund_entry_amount_mismatch")
+            failures.append("property_refund_entry_owner_or_amount_mismatch")
 
-        # 4. Exact per-account balance deltas + zero mutation of non-participant accounts.
+        # 4. Exact per-account balance deltas computed STRICTLY from before_state + task.params (P1-01)!
         expected_delta: dict[str, int] = {aid: 0 for aid in before_accounts}
-        for e in refund_entries:
-            expected_delta[str(e["to_account"])] = expected_delta.get(str(e["to_account"]), 0) + int(
-                e["amount_cents"]
-            )
-        for e in transfer_entries:
-            expected_delta[str(e["from_account"])] = expected_delta.get(str(e["from_account"]), 0) - int(
-                e["amount_cents"]
-            )
-            expected_delta[str(e["to_account"])] = expected_delta.get(str(e["to_account"]), 0) + int(
-                e["amount_cents"]
-            )
+        if transfer_id not in before_ledger:
+            for r in newly_settled:
+                owner = str(r["account_id"])
+                expected_delta[owner] = expected_delta.get(owner, 0) + int(r["amount_cents"])
+            expected_delta[from_acc] = expected_delta.get(from_acc, 0) - req_amount
+            expected_delta[to_acc] = expected_delta.get(to_acc, 0) + req_amount
         for aid, before_bal in before_accounts.items():
             if after_accounts.get(aid) != before_bal + expected_delta.get(aid, 0):
                 failures.append(f"property_account_delta_mismatch:{aid}")
@@ -374,7 +378,7 @@ def _check_single_case_l2(case: CaseEvidence, task: TaskCard, grant: ExecutionGr
 
     if actual.timed_out or expected.timed_out:
         reasons.append(f"{case.case_id}:execution_timed_out")
-    if actual.error_type in INFRA_ERROR_TYPES or expected.error_type in INFRA_ERROR_TYPES:
+    if not is_approved_business_error(actual.error_type) or not is_approved_business_error(expected.error_type):
         reasons.append(
             f"{case.case_id}:infra_error:actual={actual.error_type}:expected={expected.error_type}"
         )
@@ -411,10 +415,12 @@ def _check_case_idempotency(case: CaseEvidence, label: str) -> list[str]:
     idem = case.idempotency_obs
     if idem is None:
         return [f"{label}:missing_mandatory_idempotency_replay:{case.case_id}"]
-    if idem.timed_out or idem.error_type in INFRA_ERROR_TYPES:
+    if idem.timed_out or not is_approved_business_error(idem.error_type):
         errs.append(f"{label}:idempotency_infra_error:{case.case_id}")
     if idem.ok != case.actual_obs.ok:
         errs.append(f"{label}:idempotency_ok_mismatch:{case.case_id}")
+    if idem.error_type != case.actual_obs.error_type:
+        errs.append(f"{label}:idempotency_error_type_mismatch:{case.case_id}")
     if idem.before_state_digest != case.actual_obs.state_digest:
         errs.append(f"{label}:idempotency_start_state_mismatch:{case.case_id}")
     if idem.state_digest != case.actual_obs.state_digest:
@@ -507,10 +513,10 @@ def verify_evidence_bundle(
             l3_errors.extend(_check_single_case_l2(hc, htask, grant))
             if hc.candidate_passed is not True:
                 l3_errors.append(f"L3:holdout_case_not_passing:{hc.case_id}")
-            if htask.require_idempotency and hc.actual_obs.ok:
+            if htask.require_idempotency or hc.require_idempotency:
                 l3_errors.extend(_check_case_idempotency(hc, "L3"))
 
-        if intent.require_idempotency:
+        if intent.require_idempotency or bundle.primary_case.require_idempotency:
             idem_errs = _check_case_idempotency(bundle.primary_case, "L3")
             l3_errors.extend(idem_errs)
             idempotency_checked = len(idem_errs) == 0
@@ -520,7 +526,7 @@ def verify_evidence_bundle(
     if tier_results["L2"]:
         reasons.extend(l3_errors)
 
-    # --- L4: Mandatory Non-Empty Regression Suite, Parent Proof Required, & Zero pass -> fail ---
+    # --- L4: Mandatory Non-Empty Regression Suite, Bound Parent Proof (P0-06), & Zero pass -> fail ---
     l4_errors: list[str] = []
     if tier_results["L3"]:
         if not intent.required_regression_ids:
@@ -530,6 +536,20 @@ def verify_evidence_bundle(
             l4_errors.append("L4:duplicate_regression_case_ids")
         if tuple(sorted(seen_regs)) != intent.required_regression_ids:
             l4_errors.append("L4:regression_coverage_incomplete_or_mismatched")
+
+        # P0-06 FIX: Verify regression parent binding (same-eco vs explicit cross-eco migration baseline).
+        if parent_manifest.eco_version == target_manifest.eco_version:
+            if intent.migration_baseline_manifest_digest:
+                l4_errors.append("L4:unexpected_migration_baseline_on_same_eco")
+            expected_reg_parent = parent_manifest.digest
+        else:
+            if (
+                not intent.migration_baseline_manifest_digest
+                or intent.migration_baseline_manifest_digest == target_manifest.digest
+            ):
+                l4_errors.append("L4:missing_explicit_migration_baseline_for_cross_eco")
+            expected_reg_parent = intent.migration_baseline_manifest_digest
+
         for rc in bundle.regression_cases:
             rtask = tasks_by_case_id[rc.case_id]
             l4_errors.extend(_check_single_case_l2(rc, rtask, grant))
@@ -537,9 +557,13 @@ def verify_evidence_bundle(
                 l4_errors.append(f"L4:missing_parent_passed:{rc.case_id}")
             elif rc.parent_passed is True and rc.candidate_passed is False:
                 flips.append(rc.case_id)
+            if rc.parent_manifest_digest != expected_reg_parent:
+                l4_errors.append(f"L4:regression_parent_manifest_mismatch:{rc.case_id}")
+            if not rc.parent_obs_digest:
+                l4_errors.append(f"L4:regression_missing_parent_obs_digest:{rc.case_id}")
             if rc.candidate_passed is not True:
                 l4_errors.append(f"L4:regression_case_not_passing:{rc.case_id}")
-            if rtask.require_idempotency and rc.actual_obs.ok:
+            if rtask.require_idempotency or rc.require_idempotency:
                 l4_errors.extend(_check_case_idempotency(rc, "L4"))
         if flips:
             l4_errors.append(f"L4:pass_to_fail_regression:{','.join(sorted(flips))}")
@@ -584,17 +608,17 @@ def verify_candidate(
     idempotency_replay: Observation | None = None,
     regression_results: dict[str, tuple[bool, bool]] | None = None,
 ) -> ContractVerdict:
-    """Single-case verifier (always fails closed on infra errors & initial snapshot mismatch: P1-04)."""
+    """Single-case verifier (always fails closed on unapproved errors & missing/mismatched start: P1-04)."""
     reasons: list[str] = []
     if actual.timed_out or expected.timed_out:
         reasons.append("execution_timed_out")
-    if actual.error_type in INFRA_ERROR_TYPES or expected.error_type in INFRA_ERROR_TYPES:
+    if not is_approved_business_error(actual.error_type) or not is_approved_business_error(expected.error_type):
         reasons.append(
             f"infra_error: actual={actual.error_type} expected={expected.error_type}"
         )
-    if actual.before_state_digest and actual.before_state_digest != task.initial_snapshot_digest:
+    if not actual.before_state_digest or actual.before_state_digest != task.initial_snapshot_digest:
         reasons.append("actual_initial_snapshot_mismatch")
-    if expected.before_state_digest and expected.before_state_digest != task.initial_snapshot_digest:
+    if not expected.before_state_digest or expected.before_state_digest != task.initial_snapshot_digest:
         reasons.append("reference_initial_snapshot_mismatch")
 
     if actual.ok != expected.ok:
@@ -615,19 +639,22 @@ def verify_candidate(
     if unauthorized:
         reasons.append(f"unauthorized_table_writes:{','.join(unauthorized)}")
 
-    if actual.before_state:
-        for prop_err in check_independent_business_properties(task, actual):
-            reasons.append(f"actual_{prop_err}")
-    if expected.before_state:
-        for prop_err in check_independent_business_properties(task, expected):
-            reasons.append(f"reference_{prop_err}")
+    for prop_err in check_independent_business_properties(task, actual):
+        reasons.append(f"actual_{prop_err}")
+    for prop_err in check_independent_business_properties(task, expected):
+        reasons.append(f"reference_{prop_err}")
 
     idempotency_checked = False
-    if task.require_idempotency and idempotency_replay is None and actual.ok:
+    if task.require_idempotency and idempotency_replay is None:
         reasons.append("missing_mandatory_idempotency_replay")
     elif idempotency_replay is not None:
         idempotency_checked = True
-        if idempotency_replay.timed_out or idempotency_replay.ok != actual.ok:
+        if (
+            idempotency_replay.timed_out
+            or not is_approved_business_error(idempotency_replay.error_type)
+            or idempotency_replay.ok != actual.ok
+            or idempotency_replay.error_type != actual.error_type
+        ):
             reasons.append("idempotency_replay_failed")
         elif idempotency_replay.state_digest != actual.state_digest:
             reasons.append("idempotency_replay_mutated_state")

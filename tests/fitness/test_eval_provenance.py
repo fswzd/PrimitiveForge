@@ -13,11 +13,18 @@ from primitiveforge.gate.verify import (
 
 
 def test_exact_mcnemar_flip_p_values_match_binomial_ground_truth() -> None:
+    import pytest
+
     assert exact_mcnemar_p_value(0, 0) == 1.0
     assert abs(exact_mcnemar_p_value(6, 0) - 0.03125) < 1e-12
     assert abs(exact_mcnemar_p_value(0, 6) - 0.03125) < 1e-12
     assert abs(exact_mcnemar_p_value(7, 1) - 0.0703125) < 1e-12
     assert abs(exact_mcnemar_p_value(12, 6) - 0.237884521484375) < 1e-12
+    # Large-n log-space stability & DoS upper bound checks (P1-05 / P2-2)
+    assert exact_mcnemar_p_value(500, 500) == 1.0
+    assert exact_mcnemar_p_value(2000, 1000) < 1e-10
+    with pytest.raises(ValueError):
+        exact_mcnemar_p_value(60_000, 60_000)
 
 
 def test_eval_provenance_blocks_canary_leak_small_strata_and_count_mismatch(
@@ -102,8 +109,10 @@ def test_eval_provenance_blocks_canary_leak_small_strata_and_count_mismatch(
     )
     assert any("Strata cell sums" in e for e in validate_blind_disclosure_v2(cell_mismatch))
 
-    # 6. P1-05: Wrong net_gain, wrong pass_to_fail_count, empty strata, and bool-as-int rejected!
+    # 6. P1-05: Wrong net_gain, wrong pass_to_fail_count, empty strata, bool-as-int, & nested metadata leak rejected!
     assert any("net_gain" in e for e in validate_blind_disclosure_v2(dict(clean_export, net_gain=0.99)))
     assert any("pass_to_fail_count" in e for e in validate_blind_disclosure_v2(dict(clean_export, pass_to_fail_count=5)))
     assert any("non-empty" in e for e in validate_blind_disclosure_v2(dict(clean_export, strata=[])))
     assert any("non-negative integer" in e for e in validate_blind_disclosure_v2(dict(clean_export, both_pass=True)))
+    meta_leak = dict(clean_export, schema_version={"trace": [canary]})
+    assert any("Metadata field 'schema_version'" in e for e in validate_blind_disclosure_v2(meta_leak))

@@ -8,6 +8,7 @@ Architectural invariant: imports ONLY primitiveforge.domain + stdlib.
 from __future__ import annotations
 
 from collections import defaultdict, deque
+from datetime import datetime, timezone
 import math
 import random
 from typing import Any, Sequence
@@ -29,10 +30,31 @@ from primitiveforge.domain.contracts import (
 GRAPH_RULES_VERSION = "pf-graph-rules-v2"
 
 
+def _parse_iso_timestamp(ts: str) -> datetime | None:
+    """Parse ISO-8601 timestamp into timezone-aware UTC datetime; returns None if empty/invalid."""
+    if not ts or not isinstance(ts, str) or not ts.strip():
+        return None
+    raw = ts.strip()
+    if raw.endswith("Z") or raw.endswith("z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    return dt.astimezone(timezone.utc)
+
+
 def _trace_within_cutoff(step: TraceStep, cutoff: str) -> bool:
-    if not cutoff or not step.timestamp:
+    """Fail-closed chronological cutoff filter using parsed UTC datetimes (P1-09)."""
+    if not cutoff or not cutoff.strip():
         return True
-    return step.timestamp <= cutoff
+    cutoff_dt = _parse_iso_timestamp(cutoff)
+    step_dt = _parse_iso_timestamp(step.timestamp)
+    if cutoff_dt is None or step_dt is None:
+        return False
+    return step_dt <= cutoff_dt
 
 
 def _collect_plan_actions(steps: Sequence[PlanStep]) -> set[str]:
@@ -191,19 +213,16 @@ def shuffle_graph_preserving_degrees(
         work = list(group)
         existing_pairs = set(orig_pairs)
 
-        attempts = max(32, 8 * len(work))
-        for _ in range(attempts):
-            i, j = rng.sample(range(len(work)), 2)
+        def _try_swap_indices(i: int, j: int) -> bool:
             e1, e2 = work[i], work[j]
             if e1.src_tool == e2.src_tool or e1.dst_tool == e2.dst_tool:
-                continue
+                return False
             cand1 = (e1.src_tool, e2.dst_tool)
             cand2 = (e2.src_tool, e1.dst_tool)
             if cand1[0] == cand1[1] or cand2[0] == cand2[1] or cand1 == cand2:
-                continue
+                return False
             if cand1 in existing_pairs or cand2 in existing_pairs:
-                continue
-            # Atomic 2-edge swap strictly preserves both in-degree and out-degree multisets.
+                return False
             existing_pairs.remove((e1.src_tool, e1.dst_tool))
             existing_pairs.remove((e2.src_tool, e2.dst_tool))
             existing_pairs.add(cand1)
@@ -226,6 +245,26 @@ def shuffle_graph_preserving_degrees(
                 silent_harms=e2.silent_harms,
                 witness_runs=e2.witness_runs,
             )
+            return True
+
+        # P1-08 FIX: For len==2 do at most 1 swap (avoid even-count self-cancellation!);
+        # for len>2 run MCMC swaps, and if random walk cancels back to 0 changes, perform 1 valid swap.
+        if len(work) == 2:
+            _try_swap_indices(0, 1)
+        else:
+            attempts = max(32, 8 * len(work))
+            for _ in range(attempts):
+                i, j = rng.sample(range(len(work)), 2)
+                _try_swap_indices(i, j)
+            if all((work[k].src_tool, work[k].dst_tool) == orig_pairs[k] for k in range(len(work))):
+                swapped_once = False
+                for i in range(len(work)):
+                    for j in range(i + 1, len(work)):
+                        if _try_swap_indices(i, j):
+                            swapped_once = True
+                            break
+                    if swapped_once:
+                        break
 
         for idx, edge in enumerate(work):
             if (edge.src_tool, edge.dst_tool) != orig_pairs[idx]:
@@ -270,8 +309,9 @@ def propose_gaps(
         return ()
 
     active_graph = graph
+    is_identifiable = True
     if policy == "shuffled_graph":
-        active_graph, _, _ = shuffle_graph_preserving_degrees(graph, seed=seed)
+        active_graph, _, is_identifiable = shuffle_graph_preserving_degrees(graph, seed=seed)
 
     if policy in ("real_graph", "shuffled_graph"):
         edge_map: dict[tuple[str, str], GraphEdge] = {}
@@ -312,6 +352,7 @@ def propose_gaps(
                 params=dict(tpl["params"]),
                 witness_refs=witnesses,
                 is_hypothesis=(exp_cnt == 0),
+                identifiable=is_identifiable,
             )
             scored.append((-risk, -harms, "->".join(path), proposal))
         scored.sort(key=lambda item: (item[0], item[1], item[2]))
@@ -319,7 +360,7 @@ def propose_gaps(
 
     if policy == "timeevo_cluster":
         # Cluster failures by (tool_id, error_code) — strictly blind to graph edges, respects cutoff/eco!
-        tool_fail_counts: dict[str, int] = defaultdict(int)
+        cluster_counts: dict[tuple[str, str], int] = defaultdict(int)
         for step in traces:
             if (
                 step.split == "dev"
@@ -327,25 +368,31 @@ def propose_gaps(
                 and _trace_within_cutoff(step, graph.cutoff)
                 and not step.ok
             ):
-                tool_fail_counts[step.tool_id] += 1
-        scored_te: list[tuple[int, str, GapProposal]] = []
+                cluster_counts[(step.tool_id, step.error_code or "UNKNOWN")] += 1
+        scored_te: list[tuple[int, int, str, GapProposal]] = []
         for tpl in feasible_templates:
             path = tuple(str(x) for x in tpl["path"])
-            score = sum(tool_fail_counts.get(t, 0) for t in path)
+            path_set = set(path)
+            matched_clusters = [
+                (k, cnt) for k, cnt in cluster_counts.items() if k[0] in path_set
+            ]
+            total_fails = sum(cnt for _, cnt in matched_clusters)
+            distinct_clusters = len(matched_clusters)
             prop = GapProposal(
                 policy=policy,
                 seed=seed,
                 path=path,
-                observed_count=score,
-                risk=(score + 1) / (score + 2),
-                uncertainty=1.0 / math.sqrt(1.0 + score),
+                observed_count=total_fails,
+                risk=(total_fails + 1) / (total_fails + 2),
+                uncertainty=1.0 / math.sqrt(1.0 + total_fails),
                 family=str(tpl["family"]),
                 params=dict(tpl["params"]),
+                witness_refs=tuple(sorted(f"{t}:{err}={cnt}" for (t, err), cnt in matched_clusters)),
                 is_hypothesis=False,
             )
-            scored_te.append((-score, "->".join(path), prop))
-        scored_te.sort(key=lambda x: (x[0], x[1]))
-        return tuple(x[2] for x in scored_te[:budget])
+            scored_te.append((-total_fails, -distinct_clusters, "->".join(path), prop))
+        scored_te.sort(key=lambda x: (x[0], x[1], x[2]))
+        return tuple(x[3] for x in scored_te[:budget])
 
     if policy == "teal_batched":
         rng = random.Random(seed)
