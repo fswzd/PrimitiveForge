@@ -372,6 +372,22 @@ def test_p106_blocks_action_missing_from_manifest_unbound_var_and_deep_if_nestin
     assert r_err["error_type"] == "ConflictError"
     assert len(str(r_err["error_message"])) <= 1040
 
+    # P1-06 exact boundary: _emit_bounded_json at exact max_bytes MUST NOT add trailing newline overflow!
+    import io
+    from contextlib import redirect_stdout
+    from primitiveforge.sandbox.interpreter import _emit_bounded_json
+
+    buf = io.StringIO()
+    exact_payload = {"ok": True, "v": "A" * 100}
+    import json
+
+    exact_len = len(json.dumps(exact_payload, sort_keys=True).encode("utf-8"))
+    with redirect_stdout(buf):
+        _emit_bounded_json(exact_payload, max_bytes=exact_len)
+    emitted = buf.getvalue().encode("utf-8")
+    assert len(emitted) == exact_len
+    assert json.loads(emitted.decode("utf-8")) == exact_payload
+
 
 def test_sandbox_fails_closed_on_forbidden_actions_network_or_unverified_docker(
     tmp_path: Path,

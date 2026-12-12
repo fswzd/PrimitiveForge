@@ -855,7 +855,8 @@ def _emit_bounded_json(payload: dict[str, Any], max_bytes: int = MAX_OUTPUT_BYTE
             },
             sort_keys=True,
         )
-    print(out_str)
+    sys.stdout.write(out_str)
+    sys.stdout.flush()
 
 
 def main() -> int:

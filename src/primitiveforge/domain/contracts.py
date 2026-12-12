@@ -678,6 +678,7 @@ class Observation:
             "state_digest": self.state_digest,
             "mutated_tables": list(self.mutated_tables),
             "timed_out": self.timed_out,
+            "before_state": deep_thaw(self.before_state),
             "before_state_digest": self.before_state_digest,
             "schema_digest": self.schema_digest,
             "primitive_calls_used": self.primitive_calls_used,

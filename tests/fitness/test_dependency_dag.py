@@ -254,6 +254,13 @@ def test_dependency_dag_checker_catches_illegal_relative_root_and_dynamic_bypass
     assert "references forbidden dynamic builtin '__import__'" in joined
     assert len(violations) >= 8
 
+    # NEW-02 isolated check: standalone `import builtins` (without from-import) MUST be caught on its own!
+    iso_src = tmp_path / "iso_builtins" / "primitiveforge"
+    (iso_src / "world").mkdir(parents=True)
+    (iso_src / "world" / "only_builtins.py").write_text("import builtins\n", encoding="utf-8")
+    iso_violations = audit_dependency_tree(iso_src)
+    assert any("imports forbidden 'builtins'" in v for v in iso_violations)
+
 
 def test_spec_as_architecture_documents_and_all_eleven_adrs_exist() -> None:
     required = [

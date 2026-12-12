@@ -882,3 +882,185 @@ def test_p001_p002_p004_p006_isolated_corruption_crossbind_and_regression_parent
     conn.close()
     with pytest.raises(RollbackTargetError, match="cross-binding"):
         le.rollback("rb-empty-id", expected_epoch=3, target_manifest_digest=gen1.digest, created_at="t", required_eco_version="eco-v1")
+
+    # 10. P0-02 (JSON null intent_digest on BOTH sides): MUST NOT pass via str(None) == "None"!
+    null_ev_obj = {"intent_digest": None}
+    null_ev_raw = canonical_json(null_ev_obj).encode("utf-8")
+    null_ev_dig = canonical_digest(null_ev_obj, type_tag="EvidenceBundle")
+    null_v_obj = {
+        "passed": True,
+        "target_manifest_digest": gen1.digest,
+        "evidence_digest": null_ev_dig,
+        "intent_digest": None,
+        "eco_version": "eco-v1",
+    }
+    null_v_raw = canonical_json(null_v_obj).encode("utf-8")
+    null_v_dig = canonical_digest(null_v_obj, type_tag="ContractVerdict")
+    conn = sqlite3.connect(db_e)
+    conn.execute(
+        "INSERT OR REPLACE INTO blobs(digest, media_type, payload) VALUES (?, ?, ?);",
+        (null_ev_dig, "application/vnd.primitiveforge.evidence+json", sqlite3.Binary(null_ev_raw)),
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO blobs(digest, media_type, payload) VALUES (?, ?, ?);",
+        (null_v_dig, "application/vnd.primitiveforge.verdict+json", sqlite3.Binary(null_v_raw)),
+    )
+    conn.execute(
+        "UPDATE release_events SET verdict_digest = ?, evidence_digest = ? WHERE request_id = 'p-e';",
+        (null_v_dig, null_ev_dig),
+    )
+    conn.commit()
+    conn.close()
+    with pytest.raises(RollbackTargetError, match="cross-binding"):
+        le.rollback("rb-null-id", expected_epoch=3, target_manifest_digest=gen1.digest, created_at="t", required_eco_version="eco-v1")
+
+    # 11. NEW-01 (True vs 1 return_value type confusion) + P0-01 (Gate check on tampered require_idempotency with replay kept) + P0-06 (parent_obs before_state/return_value check):
+    assert rc0.parent_obs is not None
+    # P0-06: Mutating before_state MUST change Observation.to_dict() digest!
+    mutated_pobs = Observation(
+        ok=rc0.parent_obs.ok,
+        return_value=rc0.parent_obs.return_value,
+        error_type=rc0.parent_obs.error_type,
+        error_message=rc0.parent_obs.error_message,
+        normalized_state=rc0.parent_obs.normalized_state,
+        state_digest=rc0.parent_obs.state_digest,
+        mutated_tables=rc0.parent_obs.mutated_tables,
+        before_state={"accounts": [{"account_id": "tampered", "balance_cents": 1}]},
+        before_state_digest=rc0.parent_obs.before_state_digest,
+        schema_digest=rc0.parent_obs.schema_digest,
+    )
+    assert canonical_digest(mutated_pobs.to_dict(), type_tag="ParentObservation") != rc0.parent_obs_digest
+
+    # NEW-01: True vs 1 type confusion in return_value MUST be rejected by ledger.promote()!
+    bool_obs = Observation(
+        ok=True,
+        return_value={"already_settled": True},
+        error_type=None,
+        error_message=None,
+        normalized_state=bundle.primary_case.actual_obs.normalized_state,
+        state_digest=bundle.primary_case.actual_obs.state_digest,
+        mutated_tables=bundle.primary_case.actual_obs.mutated_tables,
+        before_state=bundle.primary_case.actual_obs.before_state,
+        before_state_digest=bundle.primary_case.actual_obs.before_state_digest,
+        schema_digest=bundle.primary_case.actual_obs.schema_digest,
+    )
+    int_obs = Observation(
+        ok=True,
+        return_value={"already_settled": 1},
+        error_type=None,
+        error_message=None,
+        normalized_state=bundle.primary_case.expected_obs.normalized_state,
+        state_digest=bundle.primary_case.expected_obs.state_digest,
+        mutated_tables=bundle.primary_case.expected_obs.mutated_tables,
+        before_state=bundle.primary_case.expected_obs.before_state,
+        before_state_digest=bundle.primary_case.expected_obs.before_state_digest,
+        schema_digest=bundle.primary_case.expected_obs.schema_digest,
+    )
+    tc_prim = CaseEvidence(
+        case_id=bundle.primary_case.case_id,
+        task_digest=bundle.primary_case.task_digest,
+        actual_start_a=bundle.primary_case.actual_start_a,
+        actual_start_b=bundle.primary_case.actual_start_b,
+        expected_start=bundle.primary_case.expected_start,
+        actual_obs=bool_obs,
+        expected_obs=int_obs,
+        idempotency_obs=bundle.primary_case.idempotency_obs,
+        public_entry_called=True,
+        candidate_passed=True,
+        require_idempotency=True,
+    )
+    tc_bundle = EvidenceBundle(
+        intent=intent,
+        primary_case=tc_prim,
+        holdout_cases=bundle.holdout_cases,
+        regression_cases=bundle.regression_cases,
+    )
+    tc_verdict = ContractVerdict(
+        passed=True,
+        reasons=(),
+        candidate_digest=verdict.candidate_digest,
+        parent_manifest_digest=l0.digest,
+        snapshot_digest=verdict.snapshot_digest,
+        protocol_version=verdict.protocol_version,
+        execution_grant_digest=verdict.execution_grant_digest,
+        idempotency_checked=True,
+        target_manifest_digest=gen1.digest,
+        intent_digest=intent.digest,
+        evidence_digest=tc_bundle.digest,
+        regression_digest=tc_bundle.regression_digest,
+        holdout_digest=tc_bundle.holdout_digest,
+        eco_version=gen1.eco_version,
+        tier_results={"L1": True, "L2": True, "L3": True, "L4": True},
+    )
+    with pytest.raises(VerdictBindingError, match="return_value mismatch"):
+        l6.promote(
+            PromotionRequest(
+                request_id="p-new01-bool-vs-int",
+                expected_epoch=1,
+                parent_manifest_digest=l0.digest,
+                new_manifest=gen1,
+                verdict=tc_verdict,
+                created_at="2026-12-12T00:01:05Z",
+                intent=intent,
+                evidence_bundle=tc_bundle,
+            )
+        )
+
+    # P0-01 Gate check: tampering require_idempotency=False while KEEPING valid replay MUST fail Gate L4!
+    seed_db = tmp_path / "proof" / "seed.sqlite3"
+    snap = bundle.primary_case.expected_start
+    params = default_stage0_task_params()
+    _, valid_cand = build_stage0_candidates(params, eco_version="eco-v1")
+    task_p = compile_task_card(
+        task_id="t-pf01",
+        family=TRANSFER_TASK_FAMILY,
+        params=params,
+        initial_snapshot_digest=snap,
+        protocol_version=PROTOCOL_VERSION,
+        seed=1,
+    )
+    holdouts, regs = _build_transfer_holdouts_and_regressions(
+        snapshot_digest=snap, eco_version="eco-v1", entry_tool_id="reconcile_and_transfer"
+    )
+    tasks_map = {
+        task_p.task_id: task_p,
+        **{cid: t for cid, t, _ in holdouts},
+        **{cid: t for cid, t, _, _ in regs},
+    }
+    grant = ExecutionGrant(
+        backend=SandboxBackend.CONSTRAINED_INTERPRETER,
+        allowed_actions=L0_ACTION_NAMES,
+        allowed_write_tables=TRANSFER_ALLOWED_TABLES,
+    )
+    tampered_keep_replay_rc = CaseEvidence(
+        case_id=rc0.case_id,
+        task_digest=rc0.task_digest,
+        actual_start_a=rc0.actual_start_a,
+        actual_start_b=rc0.actual_start_b,
+        expected_start=rc0.expected_start,
+        actual_obs=rc0.actual_obs,
+        expected_obs=rc0.expected_obs,
+        idempotency_obs=rc0.idempotency_obs,  # Valid replay KEPT, flag tampered to False!
+        public_entry_called=rc0.public_entry_called,
+        parent_passed=rc0.parent_passed,
+        candidate_passed=True,
+        require_idempotency=False,
+        parent_manifest_digest=rc0.parent_manifest_digest,
+        parent_obs_digest=rc0.parent_obs_digest,
+        parent_obs=rc0.parent_obs,
+    )
+    gate_v = verify_evidence_bundle(
+        bundle=EvidenceBundle(
+            intent=intent,
+            primary_case=bundle.primary_case,
+            holdout_cases=bundle.holdout_cases,
+            regression_cases=(tampered_keep_replay_rc,),
+        ),
+        candidate=valid_cand,
+        parent_manifest=l0,
+        target_manifest=gen1,
+        grant=grant,
+        tasks_by_case_id=tasks_map,
+    )
+    assert gate_v.passed is False
+    assert any("regression_tampered_require_idempotency" in r for r in gate_v.reasons)

@@ -23,6 +23,8 @@ from primitiveforge.domain.contracts import (
     TaskCard,
     ToolManifest,
     canonical_digest,
+    canonical_json,
+    deep_thaw,
     is_approved_business_error,
 )
 
@@ -389,7 +391,7 @@ def _check_single_case_l2(case: CaseEvidence, task: TaskCard, grant: ExecutionGr
         reasons.append(
             f"{case.case_id}:error_type_mismatch:actual={actual.error_type}:expected={expected.error_type}"
         )
-    if actual.return_value != expected.return_value:
+    if canonical_json(deep_thaw(actual.return_value)) != canonical_json(deep_thaw(expected.return_value)):
         reasons.append(f"{case.case_id}:return_value_mismatch")
     if actual.state_digest != expected.state_digest:
         reasons.append(
@@ -430,7 +432,7 @@ def _check_case_idempotency(case: CaseEvidence, label: str) -> list[str]:
         errs.append(f"{label}:idempotency_wrote_tables:{case.case_id}")
     if idem.write_count != 0:
         errs.append(f"{label}:idempotency_nonzero_write_count:{case.case_id}:{idem.write_count}")
-    if idem.return_value != case.actual_obs.return_value:
+    if canonical_json(deep_thaw(idem.return_value)) != canonical_json(deep_thaw(case.actual_obs.return_value)):
         errs.append(f"{label}:idempotency_return_value_unstable:{case.case_id}")
     return errs
 
@@ -517,12 +519,16 @@ def verify_evidence_bundle(
                 l3_errors.append(f"L3:holdout_case_not_passing:{hc.case_id}")
             if htask.require_idempotency and hc.case_id not in idem_declared:
                 l3_errors.append(f"L3:holdout_missing_from_intent_idempotency_ids:{hc.case_id}")
+            if hc.case_id in idem_declared and hc.require_idempotency is not True:
+                l3_errors.append(f"L3:holdout_tampered_require_idempotency:{hc.case_id}")
             if htask.require_idempotency or hc.require_idempotency or hc.case_id in idem_declared:
                 l3_errors.extend(_check_case_idempotency(hc, "L3"))
 
         if intent.require_idempotency or bundle.primary_case.require_idempotency or bundle.primary_case.case_id in idem_declared:
             if bundle.primary_case.case_id not in idem_declared:
                 l3_errors.append("L3:primary_missing_from_intent_idempotency_ids")
+            if bundle.primary_case.require_idempotency is not True:
+                l3_errors.append("L3:primary_tampered_require_idempotency")
             idem_errs = _check_case_idempotency(bundle.primary_case, "L3")
             l3_errors.extend(idem_errs)
             idempotency_checked = len(idem_errs) == 0
@@ -579,10 +585,20 @@ def verify_evidence_bundle(
                     or rc.parent_obs.before_state_digest != rc.expected_start
                 ):
                     l4_errors.append(f"L4:regression_parent_obs_invalid:{rc.case_id}")
+                if rc.parent_passed is True and (
+                    rc.parent_obs.ok != rc.expected_obs.ok
+                    or rc.parent_obs.error_type != rc.expected_obs.error_type
+                    or canonical_json(deep_thaw(rc.parent_obs.return_value))
+                    != canonical_json(deep_thaw(rc.expected_obs.return_value))
+                    or rc.parent_obs.state_digest != rc.expected_obs.state_digest
+                ):
+                    l4_errors.append(f"L4:regression_parent_obs_contradicts_passed:{rc.case_id}")
             if rc.candidate_passed is not True:
                 l4_errors.append(f"L4:regression_case_not_passing:{rc.case_id}")
             if rtask.require_idempotency and rc.case_id not in idem_declared:
                 l4_errors.append(f"L4:regression_missing_from_intent_idempotency_ids:{rc.case_id}")
+            if rc.case_id in idem_declared and rc.require_idempotency is not True:
+                l4_errors.append(f"L4:regression_tampered_require_idempotency:{rc.case_id}")
             if rtask.require_idempotency or rc.require_idempotency or rc.case_id in idem_declared:
                 l4_errors.extend(_check_case_idempotency(rc, "L4"))
         if flips:
@@ -647,7 +663,7 @@ def verify_candidate(
         reasons.append(
             f"error_type_mismatch: actual={actual.error_type} expected={expected.error_type}"
         )
-    if actual.return_value != expected.return_value:
+    if canonical_json(deep_thaw(actual.return_value)) != canonical_json(deep_thaw(expected.return_value)):
         reasons.append("return_value_mismatch")
     if actual.state_digest != expected.state_digest:
         reasons.append(

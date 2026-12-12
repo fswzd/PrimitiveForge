@@ -27,6 +27,7 @@ from primitiveforge.domain.contracts import (
     ToolManifest,
     canonical_digest,
     canonical_json,
+    deep_thaw,
     is_approved_business_error,
     parse_strict_json,
 )
@@ -432,7 +433,9 @@ class SqliteLedger:
                         raise VerdictBindingError(f"ok mismatch in case '{case.case_id}'")
                     if case.actual_obs.error_type != case.expected_obs.error_type:
                         raise VerdictBindingError(f"error_type mismatch in case '{case.case_id}'")
-                    if case.actual_obs.return_value != case.expected_obs.return_value:
+                    if canonical_json(deep_thaw(case.actual_obs.return_value)) != canonical_json(
+                        deep_thaw(case.expected_obs.return_value)
+                    ):
                         raise VerdictBindingError(f"return_value mismatch in case '{case.case_id}' (NEW-01)")
                     if case.actual_obs.state_digest != case.expected_obs.state_digest:
                         raise VerdictBindingError(f"State digest mismatch in case '{case.case_id}'")
@@ -461,7 +464,8 @@ class SqliteLedger:
                             or not is_approved_business_error(idem.error_type)
                             or idem.ok != case.actual_obs.ok
                             or idem.error_type != case.actual_obs.error_type
-                            or idem.return_value != case.actual_obs.return_value
+                            or canonical_json(deep_thaw(idem.return_value))
+                            != canonical_json(deep_thaw(case.actual_obs.return_value))
                             or not idem.before_state
                             or idem.before_state_digest != case.actual_obs.state_digest
                             or idem.state_digest != case.actual_obs.state_digest
@@ -553,6 +557,9 @@ class SqliteLedger:
                         )
                     if rc.parent_passed is True and (
                         rc.parent_obs.ok != rc.expected_obs.ok
+                        or rc.parent_obs.error_type != rc.expected_obs.error_type
+                        or canonical_json(deep_thaw(rc.parent_obs.return_value))
+                        != canonical_json(deep_thaw(rc.expected_obs.return_value))
                         or rc.parent_obs.state_digest != rc.expected_obs.state_digest
                     ):
                         raise VerdictBindingError(
@@ -724,21 +731,27 @@ class SqliteLedger:
                         or e_bytes != canonical_json(e_decoded).encode("utf-8")
                     ):
                         raise RollbackTargetError("Historical evidence BLOB digest or canonical bytes corrupted")
-                    # P0-02 FIX: Verify non-empty verdict/evidence cross-bindings and target ownership!
-                    v_intent = str(v_decoded.get("intent_digest", "")).strip()
-                    e_intent = str(e_decoded.get("intent_digest", "")).strip()
+                    # P0-02 FIX: Strictly require non-empty str fields (blocks JSON null -> "None" bypass!).
+                    v_intent = v_decoded.get("intent_digest")
+                    e_intent = e_decoded.get("intent_digest")
+                    v_target = v_decoded.get("target_manifest_digest")
+                    v_ev = v_decoded.get("evidence_digest")
+                    v_eco = v_decoded.get("eco_version")
                     if (
                         v_decoded.get("passed") is not True
-                        or not v_intent
-                        or not e_intent
+                        or not isinstance(v_intent, str)
+                        or not isinstance(e_intent, str)
+                        or not v_intent.strip()
                         or v_intent != e_intent
-                        or str(v_decoded.get("target_manifest_digest", "")) != target_manifest_digest
-                        or str(v_decoded.get("evidence_digest", "")) != str(e_dig)
+                        or not isinstance(v_target, str)
+                        or v_target != target_manifest_digest
+                        or not isinstance(v_ev, str)
+                        or v_ev != str(e_dig)
                     ):
                         raise RollbackTargetError(
                             "Historical verdict/evidence cross-binding or target ownership mismatch (P0-02)"
                         )
-                    if str(v_decoded.get("eco_version", "")) != required_eco_version:
+                    if not isinstance(v_eco, str) or v_eco != required_eco_version:
                         raise RollbackTargetError(
                             "Historical verdict eco_version mismatch with required_eco_version (P0-02)"
                         )
