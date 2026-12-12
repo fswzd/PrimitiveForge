@@ -22,6 +22,7 @@ from primitiveforge.domain.contracts import (
     Observation,
     TaskCard,
     ToolManifest,
+    canonical_digest,
     is_approved_business_error,
 )
 
@@ -508,15 +509,20 @@ def verify_evidence_bundle(
             l3_errors.append("L3:duplicate_holdout_case_ids")
         if tuple(sorted(seen_holdouts)) != intent.required_holdout_ids:
             l3_errors.append("L3:holdout_coverage_incomplete_or_mismatched")
+        idem_declared = set(intent.idempotency_required_case_ids)
         for hc in bundle.holdout_cases:
             htask = tasks_by_case_id[hc.case_id]
             l3_errors.extend(_check_single_case_l2(hc, htask, grant))
             if hc.candidate_passed is not True:
                 l3_errors.append(f"L3:holdout_case_not_passing:{hc.case_id}")
-            if htask.require_idempotency or hc.require_idempotency:
+            if htask.require_idempotency and hc.case_id not in idem_declared:
+                l3_errors.append(f"L3:holdout_missing_from_intent_idempotency_ids:{hc.case_id}")
+            if htask.require_idempotency or hc.require_idempotency or hc.case_id in idem_declared:
                 l3_errors.extend(_check_case_idempotency(hc, "L3"))
 
-        if intent.require_idempotency or bundle.primary_case.require_idempotency:
+        if intent.require_idempotency or bundle.primary_case.require_idempotency or bundle.primary_case.case_id in idem_declared:
+            if bundle.primary_case.case_id not in idem_declared:
+                l3_errors.append("L3:primary_missing_from_intent_idempotency_ids")
             idem_errs = _check_case_idempotency(bundle.primary_case, "L3")
             l3_errors.extend(idem_errs)
             idempotency_checked = len(idem_errs) == 0
@@ -550,6 +556,7 @@ def verify_evidence_bundle(
                 l4_errors.append("L4:missing_explicit_migration_baseline_for_cross_eco")
             expected_reg_parent = intent.migration_baseline_manifest_digest
 
+        idem_declared = set(intent.idempotency_required_case_ids)
         for rc in bundle.regression_cases:
             rtask = tasks_by_case_id[rc.case_id]
             l4_errors.extend(_check_single_case_l2(rc, rtask, grant))
@@ -559,11 +566,24 @@ def verify_evidence_bundle(
                 flips.append(rc.case_id)
             if rc.parent_manifest_digest != expected_reg_parent:
                 l4_errors.append(f"L4:regression_parent_manifest_mismatch:{rc.case_id}")
-            if not rc.parent_obs_digest:
-                l4_errors.append(f"L4:regression_missing_parent_obs_digest:{rc.case_id}")
+            if rc.parent_obs is None:
+                l4_errors.append(f"L4:regression_missing_parent_obs:{rc.case_id}")
+            else:
+                exp_p_dig = canonical_digest(rc.parent_obs.to_dict(), type_tag="ParentObservation")
+                if rc.parent_obs_digest != exp_p_dig:
+                    l4_errors.append(f"L4:regression_parent_obs_digest_mismatch:{rc.case_id}")
+                if (
+                    rc.parent_obs.timed_out
+                    or not is_approved_business_error(rc.parent_obs.error_type)
+                    or not rc.parent_obs.before_state
+                    or rc.parent_obs.before_state_digest != rc.expected_start
+                ):
+                    l4_errors.append(f"L4:regression_parent_obs_invalid:{rc.case_id}")
             if rc.candidate_passed is not True:
                 l4_errors.append(f"L4:regression_case_not_passing:{rc.case_id}")
-            if rtask.require_idempotency or rc.require_idempotency:
+            if rtask.require_idempotency and rc.case_id not in idem_declared:
+                l4_errors.append(f"L4:regression_missing_from_intent_idempotency_ids:{rc.case_id}")
+            if rtask.require_idempotency or rc.require_idempotency or rc.case_id in idem_declared:
                 l4_errors.extend(_check_case_idempotency(rc, "L4"))
         if flips:
             l4_errors.append(f"L4:pass_to_fail_regression:{','.join(sorted(flips))}")

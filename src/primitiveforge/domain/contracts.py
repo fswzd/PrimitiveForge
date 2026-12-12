@@ -702,6 +702,7 @@ class EvaluationIntent:
     require_idempotency: bool = True
     allowed_removals: tuple[str, ...] = ()
     migration_baseline_manifest_digest: str = ""
+    idempotency_required_case_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -712,6 +713,11 @@ class EvaluationIntent:
         )
         object.__setattr__(
             self, "allowed_removals", tuple(sorted(str(x) for x in self.allowed_removals))
+        )
+        object.__setattr__(
+            self,
+            "idempotency_required_case_ids",
+            tuple(sorted(str(x) for x in self.idempotency_required_case_ids)),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -728,6 +734,7 @@ class EvaluationIntent:
             "require_idempotency": self.require_idempotency,
             "allowed_removals": list(self.allowed_removals),
             "migration_baseline_manifest_digest": self.migration_baseline_manifest_digest,
+            "idempotency_required_case_ids": list(self.idempotency_required_case_ids),
         }
 
     @property
@@ -753,6 +760,7 @@ class CaseEvidence:
     require_idempotency: bool = False
     parent_manifest_digest: str = ""
     parent_obs_digest: str = ""
+    parent_obs: Observation | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -770,6 +778,7 @@ class CaseEvidence:
             "require_idempotency": self.require_idempotency,
             "parent_manifest_digest": self.parent_manifest_digest,
             "parent_obs_digest": self.parent_obs_digest,
+            "parent_obs": self.parent_obs.to_dict() if self.parent_obs else None,
         }
 
     @property

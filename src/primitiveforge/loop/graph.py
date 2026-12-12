@@ -47,9 +47,7 @@ def _parse_iso_timestamp(ts: str) -> datetime | None:
 
 
 def _trace_within_cutoff(step: TraceStep, cutoff: str) -> bool:
-    """Fail-closed chronological cutoff filter using parsed UTC datetimes (P1-09)."""
-    if not cutoff or not cutoff.strip():
-        return True
+    """Fail-closed chronological cutoff filter requiring BOTH valid cutoff & step UTC timestamps (P1-09)."""
     cutoff_dt = _parse_iso_timestamp(cutoff)
     step_dt = _parse_iso_timestamp(step.timestamp)
     if cutoff_dt is None or step_dt is None:

@@ -153,7 +153,13 @@ def _is_forbidden_dynamic_attr(node: ast.Attribute) -> bool:
 def _detect_dynamic_bypasses(tree: ast.AST, label: str) -> list[str]:
     violations: list[str] = []
     for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in FORBIDDEN_DYNAMIC_CALLS:
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name in FORBIDDEN_DYNAMIC_CALLS or alias.name == "builtins":
+                    violations.append(
+                        f"{label} imports forbidden dynamic symbol '{alias.name}' (NEW-02)"
+                    )
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in FORBIDDEN_DYNAMIC_CALLS:
             violations.append(f"{label} references forbidden dynamic builtin '{node.id}'")
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Attribute) and _is_forbidden_dynamic_attr(node.func):
@@ -188,6 +194,8 @@ def audit_dependency_tree(src_root: Path) -> list[str]:
 
         if "importlib" in external:
             violations.append(f"{label} imports forbidden 'importlib'")
+        if "builtins" in external:
+            violations.append(f"{label} imports forbidden 'builtins' (NEW-02)")
 
         if bucket == "domain":
             disallowed_ext = sorted(external - ALLOWED_DOMAIN_STDLIB)
@@ -230,15 +238,21 @@ def test_dependency_dag_checker_catches_illegal_relative_root_and_dynamic_bypass
     (fake_src / "world" / "bad_alias.py").write_text(
         'f = __import__\nf("primitiveforge.ledger")\n', encoding="utf-8"
     )
+    # 7. NEW-02: import-aliased dynamic builtin `from builtins import __import__ as f`
+    (fake_src / "world" / "bad_from_builtins.py").write_text(
+        'from builtins import __import__ as f\nf("primitiveforge.ledger")\n', encoding="utf-8"
+    )
 
     violations = audit_dependency_tree(fake_src)
     joined = "\n".join(violations)
     assert "illegally imports 'cli'" in joined
     assert "illegally imports 'ledger'" in joined
     assert "imports forbidden 'importlib'" in joined
+    assert "imports forbidden 'builtins'" in joined
+    assert "imports forbidden dynamic symbol '__import__'" in joined
     assert "getattr dynamic bypass for '__import__'" in joined
     assert "references forbidden dynamic builtin '__import__'" in joined
-    assert len(violations) >= 6
+    assert len(violations) >= 8
 
 
 def test_spec_as_architecture_documents_and_all_eleven_adrs_exist() -> None:

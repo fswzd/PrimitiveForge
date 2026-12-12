@@ -830,6 +830,34 @@ def _execute_steps(
     return last_result
 
 
+def _emit_bounded_json(payload: dict[str, Any], max_bytes: int = MAX_OUTPUT_BYTES) -> None:
+    """Serialize child result with strict pre-emit truncation & hard byte cap (P1-06)."""
+    if isinstance(payload.get("error_message"), str) and len(payload["error_message"]) > 1024:
+        payload = dict(payload, error_message=payload["error_message"][:1024] + "...[truncated]")
+    diag = payload.get("diagnostic")
+    if isinstance(diag, dict) and isinstance(diag.get("message"), str) and len(diag["message"]) > 1024:
+        diag = dict(diag, message=diag["message"][:1024] + "...[truncated]")
+        payload = dict(payload, diagnostic=diag)
+    out_str = json.dumps(payload, sort_keys=True)
+    if len(out_str.encode("utf-8")) > max_bytes:
+        out_str = json.dumps(
+            {
+                "ok": False,
+                "return_value": None,
+                "error_type": "SandboxOutputLimitError",
+                "error_message": f"Child serialized output exceeded {max_bytes} bytes",
+                "timed_out": False,
+                "child_pid": os.getpid(),
+                "visible_env_keys": [],
+                "primitive_calls_used": int(payload.get("primitive_calls_used", 0)),
+                "write_count": int(payload.get("write_count", 0)),
+                "diagnostic": None,
+            },
+            sort_keys=True,
+        )
+    print(out_str)
+
+
 def main() -> int:
     raw = json.loads(sys.stdin.read())
     db_path = raw["db_path"]
@@ -840,13 +868,13 @@ def main() -> int:
     conn = sqlite3.connect(db_path, isolation_level=None)
     session_vars: dict[str, Any] = {}
     counter = [0]
+    before_changes = conn.total_changes
     try:
-        before_changes = conn.total_changes
         conn.execute("BEGIN IMMEDIATE;")
         last_result = _execute_steps(conn, steps, session_vars, eco_version, max_var_bytes, counter)
         conn.execute("COMMIT;")
         write_count = conn.total_changes - before_changes
-        out_str = json.dumps(
+        _emit_bounded_json(
             {
                 "ok": True,
                 "return_value": last_result,
@@ -858,46 +886,27 @@ def main() -> int:
                 "primitive_calls_used": counter[0],
                 "write_count": write_count,
                 "diagnostic": None,
-            },
-            sort_keys=True,
+            }
         )
-        if len(out_str.encode("utf-8")) > MAX_OUTPUT_BYTES:
-            out_str = json.dumps(
-                {
-                    "ok": False,
-                    "return_value": None,
-                    "error_type": "SandboxOutputLimitError",
-                    "error_message": f"Child serialized output exceeded {MAX_OUTPUT_BYTES} bytes",
-                    "timed_out": False,
-                    "child_pid": os.getpid(),
-                    "visible_env_keys": sorted(os.environ.keys()),
-                    "primitive_calls_used": counter[0],
-                    "write_count": write_count,
-                    "diagnostic": None,
-                },
-                sort_keys=True,
-            )
-        print(out_str)
         return 0
     except Exception as exc:
+        # P1-03 FIX: Capture real pre-rollback write count instead of masking with hardcoded 0!
+        attempted_writes = conn.total_changes - before_changes
         if conn.in_transaction:
             conn.execute("ROLLBACK;")
-        print(
-            json.dumps(
-                {
-                    "ok": False,
-                    "return_value": None,
-                    "error_type": type(exc).__name__,
-                    "error_message": str(exc),
-                    "timed_out": False,
-                    "child_pid": os.getpid(),
-                    "visible_env_keys": sorted(os.environ.keys()),
-                    "primitive_calls_used": counter[0],
-                    "write_count": 0,
-                    "diagnostic": _build_diagnostic(exc),
-                },
-                sort_keys=True,
-            )
+        _emit_bounded_json(
+            {
+                "ok": False,
+                "return_value": None,
+                "error_type": type(exc).__name__,
+                "error_message": str(exc),
+                "timed_out": False,
+                "child_pid": os.getpid(),
+                "visible_env_keys": sorted(os.environ.keys()),
+                "primitive_calls_used": counter[0],
+                "write_count": attempted_writes,
+                "diagnostic": _build_diagnostic(exc),
+            }
         )
         return 0
     finally:

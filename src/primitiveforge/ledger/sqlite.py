@@ -323,8 +323,8 @@ class SqliteLedger:
                         replayed_idempotent=True,
                     )
 
-                if not req.verdict.passed:
-                    raise VerdictBindingError("Cannot promote candidate with failed ContractVerdict")
+                if req.verdict.passed is not True:
+                    raise VerdictBindingError("Cannot promote candidate without strict verdict.passed is True (NEW-01)")
                 if req.intent is None or req.evidence_bundle is None:
                     raise VerdictBindingError(
                         "Promotion requires full EvaluationIntent and EvidenceBundle proof (PF-01)"
@@ -342,6 +342,10 @@ class SqliteLedger:
                 if req.intent.target_manifest_digest != expected_target_digest:
                     raise VerdictBindingError(
                         "EvaluationIntent target_manifest_digest does not match new_manifest.digest"
+                    )
+                if req.intent.parent_manifest_digest != req.parent_manifest_digest:
+                    raise VerdictBindingError(
+                        "EvaluationIntent parent_manifest_digest does not match parent_manifest_digest (NEW-01)"
                     )
                 if req.verdict.intent_digest != expected_intent_digest:
                     raise VerdictBindingError("Verdict intent_digest does not match EvaluationIntent")
@@ -367,13 +371,18 @@ class SqliteLedger:
                     raise VerdictBindingError("new_manifest.eco_version != verdict.eco_version")
                 if req.intent.eco_version != req.new_manifest.eco_version:
                     raise VerdictBindingError("intent.eco_version != new_manifest.eco_version")
+                if (
+                    req.verdict.protocol_version != req.intent.protocol_version
+                    or req.new_manifest.protocol_version != req.intent.protocol_version
+                ):
+                    raise VerdictBindingError("protocol_version mismatch across manifest/intent/verdict (NEW-01)")
                 for tier in ("L1", "L2", "L3", "L4"):
                     if req.verdict.tier_results.get(tier) is not True:
                         raise VerdictBindingError(f"Verdict missing passing tier {tier}")
 
-                # P0-01 FIX: Independently verify actual evidence facts (not just self-consistent digests!).
+                # P0-01 + NEW-01 FIX: Independently verify actual evidence facts & intent-declared idempotency set.
                 bundle = req.evidence_bundle
-                if not bundle.property_checks_passed or bundle.property_failures:
+                if bundle.property_checks_passed is not True or bundle.property_failures:
                     raise VerdictBindingError("EvidenceBundle reports failed independent property checks")
                 if not req.intent.required_holdout_ids or not req.intent.required_regression_ids:
                     raise VerdictBindingError("EvaluationIntent must declare non-empty holdout and regression suites")
@@ -385,15 +394,23 @@ class SqliteLedger:
                 if len(reg_ids) != len(set(reg_ids)) or tuple(sorted(reg_ids)) != req.intent.required_regression_ids:
                     raise VerdictBindingError("Regression case evidence does not match required_regression_ids")
 
+                idem_required_set = set(req.intent.idempotency_required_case_ids)
+                if req.intent.require_idempotency is True and bundle.primary_case.case_id not in idem_required_set:
+                    raise VerdictBindingError(
+                        "EvaluationIntent must list primary case in idempotency_required_case_ids (P0-01)"
+                    )
+
                 new_tool_ids = {t.tool_id for t in req.new_manifest.tools}
                 if req.intent.public_entry_tool_id not in new_tool_ids:
                     raise VerdictBindingError("public_entry_tool_id is missing from new_manifest")
-                if not bundle.primary_case.public_entry_called:
+                if bundle.primary_case.public_entry_called is not True:
                     raise VerdictBindingError("Primary evidence did not invoke target public entrypoint")
 
                 for case in (bundle.primary_case, *bundle.holdout_cases, *bundle.regression_cases):
                     if not case.expected_start:
                         raise VerdictBindingError(f"Case '{case.case_id}' missing expected_start")
+                    if not case.actual_obs.before_state or not case.expected_obs.before_state:
+                        raise VerdictBindingError(f"Case '{case.case_id}' missing before_state snapshot (NEW-01)")
                     if (
                         case.actual_start_a != case.expected_start
                         or case.actual_start_b != case.expected_start
@@ -411,19 +428,28 @@ class SqliteLedger:
                             f"Unapproved/infrastructure error in case '{case.case_id}': "
                             f"actual={case.actual_obs.error_type}, expected={case.expected_obs.error_type}"
                         )
-                    if case.actual_obs.ok != case.expected_obs.ok:
+                    if type(case.actual_obs.ok) is not bool or case.actual_obs.ok != case.expected_obs.ok:
                         raise VerdictBindingError(f"ok mismatch in case '{case.case_id}'")
                     if case.actual_obs.error_type != case.expected_obs.error_type:
                         raise VerdictBindingError(f"error_type mismatch in case '{case.case_id}'")
+                    if case.actual_obs.return_value != case.expected_obs.return_value:
+                        raise VerdictBindingError(f"return_value mismatch in case '{case.case_id}' (NEW-01)")
                     if case.actual_obs.state_digest != case.expected_obs.state_digest:
                         raise VerdictBindingError(f"State digest mismatch in case '{case.case_id}'")
                     if case.candidate_passed is not True:
                         raise VerdictBindingError(f"Case '{case.case_id}' did not pass candidate verification")
 
-                    # P0-01 + P1-03 FIX: Verify idempotency replay invariants on primary, holdout, AND regression!
-                    must_have_idem = case.require_idempotency or (
-                        case is bundle.primary_case and req.intent.require_idempotency
+                    # P0-01 FIX: Intent-declared idempotency set cannot be disabled via CaseEvidence tampering!
+                    declared_idem = case.case_id in idem_required_set
+                    must_have_idem = (
+                        declared_idem
+                        or case.require_idempotency is True
+                        or (case is bundle.primary_case and req.intent.require_idempotency is True)
                     )
+                    if declared_idem and case.require_idempotency is not True:
+                        raise VerdictBindingError(
+                            f"Case '{case.case_id}' tampered require_idempotency flag against intent (P0-01)"
+                        )
                     if must_have_idem and case.idempotency_obs is None:
                         raise VerdictBindingError(
                             f"Case '{case.case_id}' missing mandatory idempotency replay evidence"
@@ -435,6 +461,8 @@ class SqliteLedger:
                             or not is_approved_business_error(idem.error_type)
                             or idem.ok != case.actual_obs.ok
                             or idem.error_type != case.actual_obs.error_type
+                            or idem.return_value != case.actual_obs.return_value
+                            or not idem.before_state
                             or idem.before_state_digest != case.actual_obs.state_digest
                             or idem.state_digest != case.actual_obs.state_digest
                             or idem.mutated_tables
@@ -503,9 +531,32 @@ class SqliteLedger:
                         raise VerdictBindingError(
                             f"Regression case '{rc.case_id}' parent_manifest_digest mismatch (P0-06)"
                         )
-                    if not rc.parent_obs_digest:
+                    if rc.parent_obs is None:
                         raise VerdictBindingError(
-                            f"Regression case '{rc.case_id}' missing parent_obs_digest (P0-06)"
+                            f"Regression case '{rc.case_id}' missing concrete parent_obs evidence (P0-06)"
+                        )
+                    expected_p_digest = canonical_digest(
+                        rc.parent_obs.to_dict(), type_tag="ParentObservation"
+                    )
+                    if rc.parent_obs_digest != expected_p_digest:
+                        raise VerdictBindingError(
+                            f"Regression case '{rc.case_id}' parent_obs_digest does not match parent_obs (P0-06)"
+                        )
+                    if (
+                        rc.parent_obs.timed_out
+                        or not is_approved_business_error(rc.parent_obs.error_type)
+                        or not rc.parent_obs.before_state
+                        or rc.parent_obs.before_state_digest != rc.expected_start
+                    ):
+                        raise VerdictBindingError(
+                            f"Regression case '{rc.case_id}' parent_obs failed initial/infra invariants (P0-06)"
+                        )
+                    if rc.parent_passed is True and (
+                        rc.parent_obs.ok != rc.expected_obs.ok
+                        or rc.parent_obs.state_digest != rc.expected_obs.state_digest
+                    ):
+                        raise VerdictBindingError(
+                            f"Regression case '{rc.case_id}' parent_obs contradicts parent_passed=True (P0-06)"
                         )
 
                 # P0-01 FIX: Prevent silently dropping protected L0 / contracted tools!
@@ -673,12 +724,16 @@ class SqliteLedger:
                         or e_bytes != canonical_json(e_decoded).encode("utf-8")
                     ):
                         raise RollbackTargetError("Historical evidence BLOB digest or canonical bytes corrupted")
-                    # P0-02 FIX: Verify verdict/evidence cross-bindings and target ownership!
+                    # P0-02 FIX: Verify non-empty verdict/evidence cross-bindings and target ownership!
+                    v_intent = str(v_decoded.get("intent_digest", "")).strip()
+                    e_intent = str(e_decoded.get("intent_digest", "")).strip()
                     if (
                         v_decoded.get("passed") is not True
+                        or not v_intent
+                        or not e_intent
+                        or v_intent != e_intent
                         or str(v_decoded.get("target_manifest_digest", "")) != target_manifest_digest
                         or str(v_decoded.get("evidence_digest", "")) != str(e_dig)
-                        or str(v_decoded.get("intent_digest", "")) != str(e_decoded.get("intent_digest", ""))
                     ):
                         raise RollbackTargetError(
                             "Historical verdict/evidence cross-binding or target ownership mismatch (P0-02)"

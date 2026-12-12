@@ -291,6 +291,87 @@ def test_p106_blocks_action_missing_from_manifest_unbound_var_and_deep_if_nestin
     assert huge_res["ok"] is False
     assert huge_res["error_type"] == "SandboxOutputLimitError"
 
+    # 5. P1-03 + P1-06: Exception path reports REAL pre-rollback write_count AND bounds huge error strings!
+    from primitiveforge.adapters.replay import build_evolved_manifest
+    from primitiveforge.seeds.transfer_world import build_valid_compose_tool
+
+    gen1 = build_evolved_manifest(l0, build_valid_compose_tool("eco-v1"))
+    # Carol has a PENDING refund; transferring 999999 settles refund (writes!) then fails with InsufficientFundsError!
+    fail_after_write_plan = CandidatePlan(
+        candidate_id="cand-fail-after-write",
+        action_kind=ToolActionKind.COMPOSE_WRAP,
+        steps=(
+            PlanStep(
+                op="call",
+                action="reconcile_and_transfer",
+                args={
+                    "from_account": "carol",
+                    "to_account": "bob",
+                    "amount_cents": 999999,
+                    "currency": "USD",
+                    "transfer_id": "tx-fail-write-count",
+                },
+            ),
+        ),
+    )
+    fail_res = run_candidate_isolated(fail_after_write_plan, gen1, grant, seed_db, tmp_path / "m5")
+    assert fail_res["ok"] is False
+    assert fail_res["error_type"] == "InsufficientFundsError"
+    assert fail_res["write_count"] > 0  # Pre-rollback writes are NOT masked as 0!
+
+    # Huge exception message (>70 KB invalid account_id / transfer_id) is cleanly truncated <= 64 KB!
+    huge_err_plan = CandidatePlan(
+        candidate_id="cand-huge-err",
+        action_kind=ToolActionKind.L0_SEED,
+        steps=(
+            PlanStep(
+                op="call",
+                action="post_transfer",
+                args={
+                    "from_account": "alice",
+                    "to_account": "bob",
+                    "amount_cents": 1,
+                    "currency": "USD",
+                    "transfer_id": "E" * 70_000,
+                },
+            ),
+        ),
+    )
+    # First insert transfer_id, then conflict with huge ID -> ConflictError with huge message gets bounded!
+    huge_db = clone_snapshot(seed_db, tmp_path / "m6" / "db.sqlite3")
+    r_ok = run_candidate_isolated(huge_err_plan, l0, grant, huge_db, tmp_path / "m6_a")
+    assert r_ok["error_type"] == "SandboxOutputLimitError"  # return_value echoed huge transfer_id!
+    # Trigger huge error message via ConflictError directly on an inserted huge entry_id:
+    conn = sqlite3.connect(huge_db)
+    huge_id = "C" * 70_000
+    conn.execute(
+        "INSERT INTO ledger_entries(entry_id, from_account, to_account, amount_cents, kind, currency) VALUES (?, 'alice', 'bob', 1, 'TRANSFER', 'USD');",
+        (huge_id,),
+    )
+    conn.commit()
+    conn.close()
+    conflict_huge_plan = CandidatePlan(
+        candidate_id="cand-huge-conflict",
+        action_kind=ToolActionKind.L0_SEED,
+        steps=(
+            PlanStep(
+                op="call",
+                action="post_transfer",
+                args={
+                    "from_account": "alice",
+                    "to_account": "carol",
+                    "amount_cents": 99,
+                    "currency": "USD",
+                    "transfer_id": huge_id,
+                },
+            ),
+        ),
+    )
+    r_err = run_candidate_isolated(conflict_huge_plan, l0, grant, huge_db, tmp_path / "m6_b")
+    assert r_err["ok"] is False
+    assert r_err["error_type"] == "ConflictError"
+    assert len(str(r_err["error_message"])) <= 1040
+
 
 def test_sandbox_fails_closed_on_forbidden_actions_network_or_unverified_docker(
     tmp_path: Path,

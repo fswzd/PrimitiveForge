@@ -245,6 +245,7 @@ def _evaluate_case_evidence(
     parent_passed: bool | None = None
     parent_manifest_digest = ""
     parent_obs_digest = ""
+    parent_actual_obs: Observation | None = None
     if parent_manifest is not None and parent_plan is not None:
         parent_actual, _, _, parent_v = _run_candidate_pair_detailed(
             manifest=parent_manifest,
@@ -257,6 +258,7 @@ def _evaluate_case_evidence(
         )
         parent_passed = parent_v.passed
         parent_manifest_digest = parent_manifest.digest
+        parent_actual_obs = parent_actual
         parent_obs_digest = canonical_digest(parent_actual.to_dict(), type_tag="ParentObservation")
 
     entry_called = any(step.action == public_entry_tool_id for step in plan.steps)
@@ -275,6 +277,7 @@ def _evaluate_case_evidence(
         require_idempotency=check_idempotency or task.require_idempotency,
         parent_manifest_digest=parent_manifest_digest,
         parent_obs_digest=parent_obs_digest,
+        parent_obs=parent_actual_obs,
     )
 
 
@@ -319,6 +322,15 @@ def evaluate_target_manifest_four_tier(
         reg_parent_manifest = parent_eval_manifest
         migration_baseline_digest = parent_eval_manifest.digest
 
+    idem_required_ids = [
+        cid
+        for cid, t in (
+            (primary_task.task_id, primary_task),
+            *((cid, htask) for cid, htask, _ in holdout_tasks),
+            *((cid, rtask) for cid, rtask, _, _ in regression_tasks),
+        )
+        if t.require_idempotency
+    ]
     intent = EvaluationIntent(
         parent_manifest_digest=parent_manifest.digest,
         expected_epoch=expected_epoch,
@@ -331,6 +343,7 @@ def evaluate_target_manifest_four_tier(
         required_holdout_ids=tuple(cid for cid, _, _ in holdout_tasks),
         require_idempotency=primary_task.require_idempotency,
         migration_baseline_manifest_digest=migration_baseline_digest,
+        idempotency_required_case_ids=tuple(idem_required_ids),
     )
 
     primary_plan = CandidatePlan(
@@ -790,8 +803,8 @@ def _render_workbench_html(report: dict[str, Any]) -> str:
 
   <div class="card">
     <h2>第一幕：真实 L0 失败暴露 vs 强 I-PTC L0 有状态对照</h2>
-    <p><span class="badge b-bad">教学基线 · 朴素 L0 失败</span> 直接调用 <code>post_transfer</code> 漏结待退款 → <code>{html.escape(str(report['act1_exposure']['naive_l0_error']))}</code>（结构化诊断：<code>{html.escape(str(report['act1_exposure']['naive_diagnostic_code']))}</code>）</p>
-    <p><span class="badge b-ok">公平主对照 · 强 I-PTC L0 通过</span> 同快照、同幂等校验下用有状态 <code>bind + if + call</code> 解决，消耗原语调用 <b>{html.escape(str(report['act1_exposure']['strong_l0_primitive_calls']))}</b> 次</p>
+    <p><span class="badge {'b-ok' if report['act1_exposure']['naive_l0_passed'] else 'b-bad'}">教学基线 · 朴素 L0 {'通过' if report['act1_exposure']['naive_l0_passed'] else '失败'}</span> 直接调用 <code>post_transfer</code> 漏结待退款 → <code>{html.escape(str(report['act1_exposure']['naive_l0_error']))}</code>（结构化诊断：<code>{html.escape(str(report['act1_exposure']['naive_diagnostic_code']))}</code>）</p>
+    <p><span class="badge {'b-ok' if report['act1_exposure']['strong_l0_passed'] else 'b-bad'}">公平主对照 · 强 I-PTC L0 {'通过' if report['act1_exposure']['strong_l0_passed'] else '失败'}</span> 同快照、同幂等校验下用有状态 <code>bind + if + call</code> 解决，消耗原语调用 <b>{html.escape(str(report['act1_exposure']['strong_l0_primitive_calls']))}</b> 次</p>
   </div>
 
   <div class="card">

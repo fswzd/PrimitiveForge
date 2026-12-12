@@ -211,6 +211,10 @@ def test_p108_p109_2edge_swap_chain_cutoff_filter_and_full_path_unknown_combo() 
         ("settle_pending_refunds", "post_transfer"),
     }
 
+    # P1-09: Empty cutoff MUST fail closed (admitting ZERO traces, even with empty timestamps)!
+    empty_cutoff_graph = build_graph_view(chain_traces, l0, cutoff="")
+    assert [e for e in empty_cutoff_graph.edges if e.edge_kind != EdgeKind.CONTAINS] == []
+
     # P1-08: On 2-edge chain A->B, B->C, no simple 2-edge swap exists without self-loop (B->B).
     # Must preserve BOTH in-degree & out-degree and report identifiable=False (incl. in propose_gaps)!
     shuffled, swap_ratio, identifiable = shuffle_graph_preserving_degrees(graph, seed=7)

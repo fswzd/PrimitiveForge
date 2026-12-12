@@ -372,6 +372,17 @@ def test_five_act_mvp_demo_and_html_workbench_generation(tmp_path: Path) -> None
     assert "<svg" in content
     assert "reconcile_merchant_fx_settlement" in content
 
+    # P1-07: Verify HTML dynamically renders failure state (zero hardcoded "通过"/"均通过"!).
+    from primitiveforge.cli import _render_workbench_html
+
+    failed_report = dict(report)
+    failed_report["act1_exposure"] = dict(report["act1_exposure"], strong_l0_passed=False)
+    failed_report["act5_drift"] = dict(report["act5_drift"], strong_l0_unseen_passed=False)
+    failed_html = _render_workbench_html(failed_report)
+    assert "公平主对照 · 强 I-PTC L0 失败" in failed_html
+    assert "公平主对照 · 强 I-PTC L0 通过" not in failed_html
+    assert "强 L0 <b>失败</b>" in failed_html
+
 
 def test_ten_cold_snapshot_replays_are_100_percent_deterministic(tmp_path: Path) -> None:
     l0 = build_l0_manifest()
@@ -554,6 +565,9 @@ def test_gate_blocks_missing_regression_missing_idempotency_and_pass_to_fail(tmp
         required_regression_ids=(),
         required_holdout_ids=full_intent.required_holdout_ids,
         require_idempotency=full_intent.require_idempotency,
+        idempotency_required_case_ids=tuple(
+            x for x in full_intent.idempotency_required_case_ids if x not in full_intent.required_regression_ids
+        ),
     )
     empty_reg_bundle = EvidenceBundle(
         intent=empty_reg_intent,

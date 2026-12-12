@@ -374,6 +374,7 @@ def test_p001_p002_p004_p006_isolated_corruption_crossbind_and_regression_parent
         require_idempotency=True,
         parent_manifest_digest=rc0.parent_manifest_digest,
         parent_obs_digest=rc0.parent_obs_digest,
+        parent_obs=rc0.parent_obs,
     )
     bad_reg_bundle = EvidenceBundle(
         intent=intent,
@@ -521,6 +522,7 @@ def test_p001_p002_p004_p006_isolated_corruption_crossbind_and_regression_parent
         required_regression_ids=intent.required_regression_ids,
         required_holdout_ids=intent.required_holdout_ids,
         require_idempotency=intent.require_idempotency,
+        idempotency_required_case_ids=intent.idempotency_required_case_ids,
     )
     re_bundle = EvidenceBundle(
         intent=re_intent,
@@ -587,6 +589,7 @@ def test_p001_p002_p004_p006_isolated_corruption_crossbind_and_regression_parent
         require_idempotency=rc0.require_idempotency,
         parent_manifest_digest="substituted_fake_parent_digest",
         parent_obs_digest=rc0.parent_obs_digest,
+        parent_obs=rc0.parent_obs,
     )
     sub_bundle = EvidenceBundle(
         intent=intent,
@@ -624,3 +627,258 @@ def test_p001_p002_p004_p006_isolated_corruption_crossbind_and_regression_parent
                 evidence_bundle=sub_bundle,
             )
         )
+
+    # 6. P0-06 (forged parent_obs_digest="x"): MUST be rejected by ledger.promote()!
+    forged_pobs_rc = CaseEvidence(
+        case_id=rc0.case_id,
+        task_digest=rc0.task_digest,
+        actual_start_a=rc0.actual_start_a,
+        actual_start_b=rc0.actual_start_b,
+        expected_start=rc0.expected_start,
+        actual_obs=rc0.actual_obs,
+        expected_obs=rc0.expected_obs,
+        idempotency_obs=rc0.idempotency_obs,
+        public_entry_called=rc0.public_entry_called,
+        parent_passed=rc0.parent_passed,
+        candidate_passed=True,
+        require_idempotency=rc0.require_idempotency,
+        parent_manifest_digest=l0.digest,
+        parent_obs_digest="x",
+        parent_obs=rc0.parent_obs,
+    )
+    forged_pobs_bundle = EvidenceBundle(
+        intent=intent,
+        primary_case=bundle.primary_case,
+        holdout_cases=bundle.holdout_cases,
+        regression_cases=(forged_pobs_rc,),
+    )
+    forged_pobs_verdict = ContractVerdict(
+        passed=True,
+        reasons=(),
+        candidate_digest=verdict.candidate_digest,
+        parent_manifest_digest=l0.digest,
+        snapshot_digest=verdict.snapshot_digest,
+        protocol_version=verdict.protocol_version,
+        execution_grant_digest=verdict.execution_grant_digest,
+        idempotency_checked=True,
+        target_manifest_digest=gen1.digest,
+        intent_digest=intent.digest,
+        evidence_digest=forged_pobs_bundle.digest,
+        regression_digest=forged_pobs_bundle.regression_digest,
+        holdout_digest=forged_pobs_bundle.holdout_digest,
+        eco_version=gen1.eco_version,
+        tier_results={"L1": True, "L2": True, "L3": True, "L4": True},
+    )
+    with pytest.raises(VerdictBindingError, match="parent_obs_digest does not match"):
+        l6.promote(
+            PromotionRequest(
+                request_id="p-6-forged-pobs",
+                expected_epoch=1,
+                parent_manifest_digest=l0.digest,
+                new_manifest=gen1,
+                verdict=forged_pobs_verdict,
+                created_at="2026-12-12T00:01:01Z",
+                intent=intent,
+                evidence_bundle=forged_pobs_bundle,
+            )
+        )
+
+    # 7. P0-01: Tampering CaseEvidence.require_idempotency=False against intent.idempotency_required_case_ids -> REJECTED!
+    tampered_idem_rc = CaseEvidence(
+        case_id=rc0.case_id,
+        task_digest=rc0.task_digest,
+        actual_start_a=rc0.actual_start_a,
+        actual_start_b=rc0.actual_start_b,
+        expected_start=rc0.expected_start,
+        actual_obs=rc0.actual_obs,
+        expected_obs=rc0.expected_obs,
+        idempotency_obs=None,
+        public_entry_called=rc0.public_entry_called,
+        parent_passed=rc0.parent_passed,
+        candidate_passed=True,
+        require_idempotency=False,
+        parent_manifest_digest=l0.digest,
+        parent_obs_digest=rc0.parent_obs_digest,
+        parent_obs=rc0.parent_obs,
+    )
+    t_idem_bundle = EvidenceBundle(
+        intent=intent,
+        primary_case=bundle.primary_case,
+        holdout_cases=bundle.holdout_cases,
+        regression_cases=(tampered_idem_rc,),
+    )
+    t_idem_verdict = ContractVerdict(
+        passed=True,
+        reasons=(),
+        candidate_digest=verdict.candidate_digest,
+        parent_manifest_digest=l0.digest,
+        snapshot_digest=verdict.snapshot_digest,
+        protocol_version=verdict.protocol_version,
+        execution_grant_digest=verdict.execution_grant_digest,
+        idempotency_checked=True,
+        target_manifest_digest=gen1.digest,
+        intent_digest=intent.digest,
+        evidence_digest=t_idem_bundle.digest,
+        regression_digest=t_idem_bundle.regression_digest,
+        holdout_digest=t_idem_bundle.holdout_digest,
+        eco_version=gen1.eco_version,
+        tier_results={"L1": True, "L2": True, "L3": True, "L4": True},
+    )
+    with pytest.raises(VerdictBindingError, match="tampered require_idempotency"):
+        l6.promote(
+            PromotionRequest(
+                request_id="p-1-tamper-idem",
+                expected_epoch=1,
+                parent_manifest_digest=l0.digest,
+                new_manifest=gen1,
+                verdict=t_idem_verdict,
+                created_at="2026-12-12T00:01:02Z",
+                intent=intent,
+                evidence_bundle=t_idem_bundle,
+            )
+        )
+
+    # 8. NEW-01: Truthy non-bool passed="false", wrong intent.parent_manifest_digest, & mismatched return_value -> REJECTED!
+    nonbool_verdict = ContractVerdict(
+        passed="false",  # type: ignore[arg-type]
+        reasons=(),
+        candidate_digest=verdict.candidate_digest,
+        parent_manifest_digest=l0.digest,
+        snapshot_digest=verdict.snapshot_digest,
+        protocol_version=verdict.protocol_version,
+        execution_grant_digest=verdict.execution_grant_digest,
+        idempotency_checked=True,
+        target_manifest_digest=gen1.digest,
+        intent_digest=intent.digest,
+        evidence_digest=bundle.digest,
+        regression_digest=bundle.regression_digest,
+        holdout_digest=bundle.holdout_digest,
+        eco_version=gen1.eco_version,
+        tier_results={"L1": True, "L2": True, "L3": True, "L4": True},
+    )
+    with pytest.raises(VerdictBindingError, match="verdict.passed is True"):
+        l6.promote(
+            PromotionRequest(
+                request_id="p-new01-nonbool",
+                expected_epoch=1,
+                parent_manifest_digest=l0.digest,
+                new_manifest=gen1,
+                verdict=nonbool_verdict,
+                created_at="2026-12-12T00:01:03Z",
+                intent=intent,
+                evidence_bundle=bundle,
+            )
+        )
+
+    bad_ret_actual = Observation(
+        ok=bundle.primary_case.actual_obs.ok,
+        return_value={"status": "forged_return"},
+        error_type=None,
+        error_message=None,
+        normalized_state=bundle.primary_case.actual_obs.normalized_state,
+        state_digest=bundle.primary_case.actual_obs.state_digest,
+        mutated_tables=bundle.primary_case.actual_obs.mutated_tables,
+        before_state=bundle.primary_case.actual_obs.before_state,
+        before_state_digest=bundle.primary_case.actual_obs.before_state_digest,
+        schema_digest=bundle.primary_case.actual_obs.schema_digest,
+    )
+    bad_ret_prim = CaseEvidence(
+        case_id=bundle.primary_case.case_id,
+        task_digest=bundle.primary_case.task_digest,
+        actual_start_a=bundle.primary_case.actual_start_a,
+        actual_start_b=bundle.primary_case.actual_start_b,
+        expected_start=bundle.primary_case.expected_start,
+        actual_obs=bad_ret_actual,
+        expected_obs=bundle.primary_case.expected_obs,
+        idempotency_obs=bundle.primary_case.idempotency_obs,
+        public_entry_called=True,
+        candidate_passed=True,
+        require_idempotency=True,
+    )
+    bad_ret_bundle = EvidenceBundle(
+        intent=intent,
+        primary_case=bad_ret_prim,
+        holdout_cases=bundle.holdout_cases,
+        regression_cases=bundle.regression_cases,
+    )
+    bad_ret_verdict = ContractVerdict(
+        passed=True,
+        reasons=(),
+        candidate_digest=verdict.candidate_digest,
+        parent_manifest_digest=l0.digest,
+        snapshot_digest=verdict.snapshot_digest,
+        protocol_version=verdict.protocol_version,
+        execution_grant_digest=verdict.execution_grant_digest,
+        idempotency_checked=True,
+        target_manifest_digest=gen1.digest,
+        intent_digest=intent.digest,
+        evidence_digest=bad_ret_bundle.digest,
+        regression_digest=bad_ret_bundle.regression_digest,
+        holdout_digest=bad_ret_bundle.holdout_digest,
+        eco_version=gen1.eco_version,
+        tier_results={"L1": True, "L2": True, "L3": True, "L4": True},
+    )
+    with pytest.raises(VerdictBindingError, match="return_value mismatch"):
+        l6.promote(
+            PromotionRequest(
+                request_id="p-new01-ret",
+                expected_epoch=1,
+                parent_manifest_digest=l0.digest,
+                new_manifest=gen1,
+                verdict=bad_ret_verdict,
+                created_at="2026-12-12T00:01:04Z",
+                intent=intent,
+                evidence_bundle=bad_ret_bundle,
+            )
+        )
+
+    # 9. P0-02 (empty intent_digest on BOTH sides): MUST NOT pass rollback via "" == ""!
+    dir_empty_id = tmp_path / "p002_empty_intent"
+    dir_empty_id.mkdir()
+    db_e = dir_empty_id / "ledger.sqlite3"
+    le = SqliteLedger(db_e)
+    le.initialize_l0(l0, created_at="2026-12-12T00:00:00Z")
+    le.promote(
+        PromotionRequest(
+            request_id="p-e",
+            expected_epoch=1,
+            parent_manifest_digest=l0.digest,
+            new_manifest=gen1,
+            verdict=verdict,
+            created_at="2026-12-12T00:01:00Z",
+            intent=intent,
+            evidence_bundle=bundle,
+        )
+    )
+    le.rollback("rb-e", expected_epoch=2, target_manifest_digest=l0.digest, created_at="t", required_eco_version="eco-v1")
+    from primitiveforge.domain.contracts import canonical_digest
+
+    empty_ev_obj = {"intent_digest": ""}
+    empty_ev_raw = canonical_json(empty_ev_obj).encode("utf-8")
+    empty_ev_dig = canonical_digest(empty_ev_obj, type_tag="EvidenceBundle")
+    empty_v_obj = {
+        "passed": True,
+        "target_manifest_digest": gen1.digest,
+        "evidence_digest": empty_ev_dig,
+        "intent_digest": "",
+        "eco_version": "eco-v1",
+    }
+    empty_v_raw = canonical_json(empty_v_obj).encode("utf-8")
+    empty_v_dig = canonical_digest(empty_v_obj, type_tag="ContractVerdict")
+    conn = sqlite3.connect(db_e)
+    conn.execute(
+        "INSERT OR REPLACE INTO blobs(digest, media_type, payload) VALUES (?, ?, ?);",
+        (empty_ev_dig, "application/vnd.primitiveforge.evidence+json", sqlite3.Binary(empty_ev_raw)),
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO blobs(digest, media_type, payload) VALUES (?, ?, ?);",
+        (empty_v_dig, "application/vnd.primitiveforge.verdict+json", sqlite3.Binary(empty_v_raw)),
+    )
+    conn.execute(
+        "UPDATE release_events SET verdict_digest = ?, evidence_digest = ? WHERE request_id = 'p-e';",
+        (empty_v_dig, empty_ev_dig),
+    )
+    conn.commit()
+    conn.close()
+    with pytest.raises(RollbackTargetError, match="cross-binding"):
+        le.rollback("rb-empty-id", expected_epoch=3, target_manifest_digest=gen1.digest, created_at="t", required_eco_version="eco-v1")
