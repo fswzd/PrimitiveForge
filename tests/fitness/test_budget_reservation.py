@@ -1,4 +1,4 @@
-"""Architecture Fitness Test 3: Shared upfront budget reservation, concurrency, and Stage-0 lock."""
+"""Architecture Fitness Test 3: Single-dispatch CAS, overrun freeze (PF-03), & Stage-0 lock."""
 
 from __future__ import annotations
 
@@ -14,69 +14,132 @@ from primitiveforge.adapters.replay import (
 from primitiveforge.domain.contracts import AdapterMode, ReservationStatus
 from primitiveforge.ledger.sqlite import (
     BudgetExceededError,
+    BudgetFrozenError,
+    BudgetTransitionError,
     IdempotencyConflictError,
     PricingMissingError,
     SqliteLedger,
 )
 
 
-def test_budget_reservation_concurrency_unknown_hold_and_idempotency(tmp_path: Path) -> None:
+def test_pf03_single_dispatch_cas_unknown_hold_and_overrun_freeze_across_restart(
+    tmp_path: Path,
+) -> None:
     db = tmp_path / "budget.sqlite3"
-    # Cap = $1.00 = 1_000_000 micro-USD
     ledger = SqliteLedger(db, budget_cap_microusd=1_000_000)
 
     # Missing pricing digest fails closed.
     with pytest.raises(PricingMissingError):
-        ledger.reserve_call("res-no-price", "solver", 100_000, "", "2026-12-11T00:00:00Z")
+        ledger.reserve_call("res-no-price", "solver", 100_000, "", "2026-12-12T00:00:00Z")
 
-    # 8 concurrent threads each try to reserve $0.60 against a $1.00 cap -> strictly 1 succeeds!
-    transport_calls = 0
-
-    def try_call(idx: int) -> bool:
-        nonlocal transport_calls
+    # 8 concurrent threads race to reserve $0.60 against $1.00 cap -> strictly 1 succeeds.
+    def try_reserve(idx: int) -> bool:
         try:
             ledger.reserve_call(
                 reservation_id=f"res-race-{idx}",
                 role="solver",
                 worst_case_microusd=600_000,
-                pricing_digest="pricing-v1",
-                created_at="2026-12-11T00:00:01Z",
+                pricing_digest="pricing-v2",
+                created_at="2026-12-12T00:00:01Z",
+                request_digest=f"req-{idx}",
             )
-            transport_calls += 1
             return True
         except BudgetExceededError:
             return False
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        outcomes = list(pool.map(try_call, range(8)))
-
+        outcomes = list(pool.map(try_reserve, range(8)))
     assert sum(outcomes) == 1
-    assert transport_calls == 1
     winner_id = f"res-race-{outcomes.index(True)}"
 
-    # Timeout unknown state holds the full worst-case reservation (cannot be re-spent!).
-    held = ledger.settle_call(winner_id, 0, ReservationStatus.UNKNOWN_HOLD, "2026-12-11T00:00:02Z")
+    # PF-03 critical check: 8 concurrent callers try to acquire dispatch token for SAME reservation!
+    # Strictly ONE caller wins RESERVED -> DISPATCHED; zero duplicate outbound sends possible!
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        dispatch_wins = list(
+            pool.map(lambda _: ledger.acquire_dispatch(winner_id, "2026-12-12T00:00:02Z"), range(8))
+        )
+    assert sum(dispatch_wins) == 1
+
+    # Timeout unknown state holds full worst-case reservation.
+    held = ledger.settle_call(winner_id, 0, ReservationStatus.UNKNOWN_HOLD, "2026-12-12T00:00:03Z")
     assert held.status == ReservationStatus.UNKNOWN_HOLD
-    summary = ledger.budget_summary()
-    assert summary["held_microusd"] == 600_000
-    assert summary["remaining_microusd"] == 400_000
+    assert ledger.budget_summary()["held_microusd"] == 600_000
+    assert ledger.budget_summary()["remaining_microusd"] == 400_000
 
-    # Reconcile later to actual $0.25 -> releases unused $0.35.
-    settled = ledger.settle_call(winner_id, 250_000, ReservationStatus.SETTLED, "2026-12-11T00:00:03Z")
-    assert settled.settled_microusd == 250_000
-
-    # Duplicate identical settlement is idempotent; conflicting settlement is rejected.
-    settled_again = ledger.settle_call(
-        winner_id, 250_000, ReservationStatus.SETTLED, "2026-12-11T00:00:04Z"
+    # Reserve a second call ($0.30) while unfrozen, leaving it RESERVED (not yet dispatched).
+    ledger.reserve_call(
+        "res-queued",
+        "solver",
+        300_000,
+        "pricing-v2",
+        "2026-12-12T00:00:04Z",
+        request_digest="req-q",
     )
-    assert settled_again.settled_microusd == 250_000
-    with pytest.raises(IdempotencyConflictError):
-        ledger.settle_call(winner_id, 300_000, ReservationStatus.SETTLED, "2026-12-11T00:00:05Z")
 
-    # Persists across process/ledger restart.
+    # PF-03 overrun test: actual vendor bill ($1.20) exceeds BOTH reserved ($0.60) and cap ($1.00)!
+    # Ledger MUST record full actual charge faithfully AND immediately freeze experiment budget!
+    over = ledger.settle_call(winner_id, 1_200_000, ReservationStatus.SETTLED, "2026-12-12T00:00:05Z")
+    assert over.settled_microusd == 1_200_000
+    assert over.overrun_microusd == 600_000
+
+    summary = ledger.budget_summary()
+    assert summary["frozen"] is True
+    assert summary["settled_microusd"] == 1_200_000
+    assert summary["overrun_microusd"] == 600_000
+    assert summary["remaining_microusd"] < 0  # Overrun NOT hidden by max(0, ...)!
+
+    # Conflicting re-settlement rejected.
+    with pytest.raises(IdempotencyConflictError):
+        ledger.settle_call(winner_id, 500_000, ReservationStatus.SETTLED, "2026-12-12T00:00:06Z")
+
+    # Freeze MUST persist across SQLite reopen and block BOTH new reservations and queued dispatch!
     reopened = SqliteLedger(db, budget_cap_microusd=1_000_000)
-    assert reopened.budget_summary()["settled_microusd"] == 250_000
-    assert reopened.budget_summary()["remaining_microusd"] == 750_000
+    assert reopened.budget_summary()["frozen"] is True
+    with pytest.raises(BudgetFrozenError):
+        reopened.reserve_call("res-after-freeze", "solver", 1, "pricing-v2", "2026-12-12T00:00:07Z")
+    with pytest.raises(BudgetFrozenError):
+        reopened.acquire_dispatch("res-queued", "2026-12-12T00:00:08Z")
+
+
+def test_p003_blocks_unproven_or_nonzero_release_from_dispatched_or_unknown_hold(
+    tmp_path: Path,
+) -> None:
+    ledger = SqliteLedger(tmp_path / "p003.sqlite3", budget_cap_microusd=1_000_000)
+    ledger.reserve_call("res-1", "solver", 500_000, "pricing-v2", "2026-12-12T00:00:00Z")
+    assert ledger.acquire_dispatch("res-1", "2026-12-12T00:00:01Z") is True
+
+    # DISPATCHED -> RELEASED without zero_charge_proof_id MUST fail closed!
+    with pytest.raises(BudgetTransitionError):
+        ledger.settle_call("res-1", 0, ReservationStatus.RELEASED, "2026-12-12T00:00:02Z")
+
+    # Transition to UNKNOWN_HOLD holds full worst-case budget.
+    ledger.settle_call("res-1", 0, ReservationStatus.UNKNOWN_HOLD, "2026-12-12T00:00:03Z")
+
+    # UNKNOWN_HOLD -> RELEASED with non-zero actual_microusd MUST fail closed!
+    with pytest.raises(BudgetTransitionError):
+        ledger.settle_call(
+            "res-1",
+            100_000,
+            ReservationStatus.RELEASED,
+            "2026-12-12T00:00:04Z",
+            zero_charge_proof_id="proof-001",
+        )
+
+    # UNKNOWN_HOLD -> RELEASED without zero_charge_proof_id MUST fail closed!
+    with pytest.raises(BudgetTransitionError):
+        ledger.settle_call("res-1", 0, ReservationStatus.RELEASED, "2026-12-12T00:00:04Z")
+
+    # UNKNOWN_HOLD -> RELEASED WITH zero_charge_proof_id and actual=0 succeeds and releases funds.
+    released = ledger.settle_call(
+        "res-1",
+        0,
+        ReservationStatus.RELEASED,
+        "2026-12-12T00:00:05Z",
+        zero_charge_proof_id="provider-zero-charge-receipt-001",
+    )
+    assert released.status == ReservationStatus.RELEASED
+    assert ledger.budget_summary()["held_microusd"] == 0
+    assert ledger.budget_summary()["remaining_microusd"] == 1_000_000
 
 
 def test_stage0_blocks_live_transport_even_when_api_keys_exist(

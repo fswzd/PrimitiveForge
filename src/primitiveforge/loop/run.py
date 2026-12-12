@@ -1,7 +1,7 @@
-"""Trusted deterministic TaskCompiler and closed-loop orchestrator (ADR-002 / ADR-004).
+"""Trusted deterministic TaskCompiler and closed-loop orchestrator (ADR-002 / ADR-004 / ADR-009).
 
 Architectural invariants:
-- Imports ONLY primitiveforge.domain + stdlib.
+- Imports ONLY primitiveforge.domain + stdlib (and sibling loop.graph).
 - Receives narrow capability Protocols injected by cli.py.
 - Holds ZERO release authority (only proposes/compiles/evaluates; promotion stays in cli + ledger).
 """
@@ -9,7 +9,7 @@ Architectural invariants:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Mapping, Protocol
 
 from primitiveforge.domain.contracts import (
     CandidatePlan,
@@ -24,9 +24,13 @@ from primitiveforge.domain.contracts import (
 
 REGISTERED_TASK_FAMILIES = {
     "transfer_with_refund_reconcile": {
-        "required_params": ("from_account", "to_account", "amount_cents", "transfer_id"),
         "allowed_write_tables": ("accounts", "ledger_entries", "refund_queue"),
-    }
+        "public_goal": "Reconcile pending refunds and settle the requested account transfer safely",
+    },
+    "cross_currency_order_reconcile": {
+        "allowed_write_tables": ("accounts", "orders", "settlement_summaries"),
+        "public_goal": "Compute cross-currency net USD settlement for open merchant orders",
+    },
 }
 
 
@@ -44,7 +48,7 @@ class CandidateProposer(Protocol):
 
 class ToolRouterFn(Protocol):
     def __call__(
-        self, manifest: ToolManifest, task_family: str, slot_limit: int | None = None
+        self, manifest: ToolManifest, public_goal: str, slot_limit: int | None = None
     ) -> tuple[tuple[ToolSpec, ...], RoutingDecision]: ...
 
 
@@ -62,25 +66,40 @@ def compile_task_card(
     *,
     task_id: str,
     family: str,
-    params: dict[str, Any],
+    params: Mapping[str, Any],
     initial_snapshot_digest: str,
     protocol_version: str,
     seed: int,
+    eco_version: str = "eco-v1",
+    require_idempotency: bool = True,
 ) -> TaskCard:
     """Trusted deterministic TaskCompiler validating family, parameters, and write scope."""
     spec = REGISTERED_TASK_FAMILIES.get(family)
     if spec is None:
         raise TaskCompilationError(f"Unregistered task family: {family}")
 
-    missing = [k for k in spec["required_params"] if k not in params]
-    if missing:
-        raise TaskCompilationError(f"Missing required params for {family}: {missing}")
+    if family == "transfer_with_refund_reconcile":
+        for req in ("from_account", "to_account", "transfer_id"):
+            if req not in params:
+                raise TaskCompilationError(f"Missing required param '{req}' for {family}")
+        if eco_version == "eco-v2":
+            money = params.get("money")
+            if not isinstance(money, Mapping) or "minor" not in money or "currency" not in money:
+                raise TaskCompilationError("eco-v2 transfer requires money={minor, currency}")
+            amount = money["minor"]
+        else:
+            if "amount_cents" not in params:
+                raise TaskCompilationError("eco-v1 transfer requires amount_cents")
+            amount = params["amount_cents"]
+        if not isinstance(amount, int) or isinstance(amount, bool) or amount <= 0:
+            raise TaskCompilationError("transfer amount must be a positive integer")
+        if str(params["from_account"]) == str(params["to_account"]):
+            raise TaskCompilationError("from_account and to_account must be distinct")
 
-    amount = params["amount_cents"]
-    if not isinstance(amount, int) or amount <= 0:
-        raise TaskCompilationError("amount_cents must be a positive integer")
-    if str(params["from_account"]) == str(params["to_account"]):
-        raise TaskCompilationError("from_account and to_account must be distinct")
+    elif family == "cross_currency_order_reconcile":
+        for req in ("merchant_id", "settlement_id"):
+            if req not in params:
+                raise TaskCompilationError(f"Missing required param '{req}' for {family}")
 
     return TaskCard(
         task_id=task_id,
@@ -90,6 +109,9 @@ def compile_task_card(
         allowed_write_tables=tuple(spec["allowed_write_tables"]),
         protocol_version=protocol_version,
         seed=seed,
+        public_goal=str(spec["public_goal"]),
+        eco_version=eco_version,
+        require_idempotency=require_idempotency,
     )
 
 
@@ -118,7 +140,7 @@ def run_single_evolution_cycle(
     task_id: str = "task-stage0-001",
     seed: int = 42,
 ) -> LoopEvaluationOutcome:
-    """Run Challenger -> TaskCompiler -> Router -> Dual-Process Gate without mutating ledger."""
+    """Run Challenger -> TaskCompiler -> Unbiased Router -> Dual-Process Gate without mutating ledger."""
     family, params = gap_proposer.propose_gap(manifest)
     task = compile_task_card(
         task_id=task_id,
@@ -127,8 +149,10 @@ def run_single_evolution_cycle(
         initial_snapshot_digest=initial_snapshot_digest,
         protocol_version=manifest.protocol_version,
         seed=seed,
+        eco_version=manifest.eco_version,
     )
-    _, routing = router_fn(manifest, task.family, manifest.router_slots)
+    # Strictly pass public_goal (NEVER task.family!) to unbiased router.
+    _, routing = router_fn(manifest, task.public_goal, manifest.router_slots)
     dirty_cand, valid_cand = candidate_proposer.propose_candidates(manifest)
 
     _, _, dirty_verdict = evaluator_fn(manifest, task, dirty_cand, grant_dirty)

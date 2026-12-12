@@ -17,7 +17,7 @@
 | 修改权限和独立审查 | [工程规则](AGENTS.md) · [协作流程](docs/collaboration/golden-path.md) |
 | 对照当前实现 | [源码](src/primitiveforge/) · [测试](tests/) |
 
-## 阶段 0 离线验收
+## 阶段 0 离线验收与五幕 MVP 演示（$0 API 成本）
 
 使用已安装本项目和 pytest 的环境。源码运行时可将仓库的 `src` 加入当前进程的 `PYTHONPATH`。
 
@@ -25,6 +25,9 @@
 python -m primitiveforge.cli preflight
 python -m pytest -q
 python -m primitiveforge.cli verify-stage0
+python -m primitiveforge.cli demo-5acts --output-html .primitiveforge_runtime/workbench.html
 ```
+
+运行完 `demo-5acts` 后，用浏览器直接打开 `.primitiveforge_runtime/workbench.html` 即可查看五幕演示结果、工具依赖热力图、四级体检门控与 API V1→V2 漂移自愈证据。
 
 开发兼容 Windows + Python 3.13。正式验收使用 WSL2 Ubuntu + Python 3.12，快照放在 Linux 文件系统。

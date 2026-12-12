@@ -58,7 +58,7 @@ class OfflineReplayAdapter:
             return CandidatePlan(
                 candidate_id="pinned-evolved-call",
                 action_kind=ToolActionKind.COMPOSE_WRAP,
-                steps=(PlanStep(action="reconcile_and_transfer", args=dict(params)),),
+                steps=(PlanStep(op="call", action="reconcile_and_transfer", args=dict(params)),),
             )
         return CandidatePlan(
             candidate_id="pinned-l0-replay",
@@ -73,9 +73,8 @@ def build_adapter(
     stage0_lock: bool = True,
 ) -> OfflineReplayAdapter:
     """Factory that fails closed on LIVE_API while Stage-0 lock is enabled."""
-    if mode == AdapterMode.LIVE_API or stage0_lock and mode not in (
-        AdapterMode.OFFLINE_REPLAY,
-        AdapterMode.OFFLINE_FAKE,
+    if mode == AdapterMode.LIVE_API or (
+        stage0_lock and mode not in (AdapterMode.OFFLINE_REPLAY, AdapterMode.OFFLINE_FAKE)
     ):
         raise Stage0LiveTransportBlockedError(
             "Stage-0 offline lock forbids constructing any live model transport"
@@ -86,9 +85,15 @@ def build_adapter(
 
 
 def build_evolved_manifest(
-    parent: ToolManifest, promoted_tool: ToolSpec
+    parent: ToolManifest,
+    promoted_tool: ToolSpec,
+    *,
+    eco_version: str | None = None,
+    eco_digest: str | None = None,
 ) -> ToolManifest:
-    """Pure helper deriving next generation manifest with one added or replaced tool."""
+    """Pure helper deriving next generation manifest with one added or upgraded tool."""
+    target_eco = parent.eco_version if eco_version is None else eco_version
+    target_eco_digest = parent.eco_digest if eco_digest is None else eco_digest
     remaining = [t for t in parent.tools if t.tool_id != promoted_tool.tool_id]
     remaining.append(promoted_tool)
     return ToolManifest(
@@ -97,4 +102,7 @@ def build_evolved_manifest(
         router_slots=parent.router_slots,
         protocol_version=parent.protocol_version,
         tools=tuple(remaining),
+        eco_version=target_eco,
+        eco_digest=target_eco_digest,
+        router_policy=parent.router_policy,
     )
