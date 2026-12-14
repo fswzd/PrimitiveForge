@@ -26,6 +26,9 @@ class DomainValidationError(ValueError):
 ALLOWED_BUSINESS_ERROR_TYPES: frozenset[str] = frozenset(
     {
         "InsufficientFundsError",
+        "InsufficientInventoryError",
+        "CouponInvalidError",
+        "SubscriptionStateError",
         "ConflictError",
         "InvalidInputError",
         "EcoSchemaMismatchError",

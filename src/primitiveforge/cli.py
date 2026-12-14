@@ -95,6 +95,8 @@ def _run_candidate_pair_detailed(
     check_idempotency: bool = True,
 ) -> tuple[Observation, Observation, Observation | None, ContractVerdict]:
     """Run candidate (copy A) & reference oracle (copy B) with single idempotency replay & PF-06 checks."""
+    seed_db_path = Path(seed_db_path).resolve()
+    work_root = Path(work_root).resolve()
     cand_dir = work_root / f"cand_{candidate.candidate_id}_{task.task_id}"
     ref_dir = work_root / f"ref_{candidate.candidate_id}_{task.task_id}"
     cand_db = clone_snapshot(seed_db_path, cand_dir / "candidate_copy.sqlite3")
@@ -427,7 +429,7 @@ def _build_transfer_holdouts_and_regressions(
     list[tuple[str, TaskCard, CandidatePlan]],
     list[tuple[str, TaskCard, CandidatePlan, CandidatePlan]],
 ]:
-    if eco_version == "eco-v2":
+    if eco_version in ("eco-v2", "eco-v3"):
         carol_params: dict[str, Any] = {
             "from_account": "carol",
             "to_account": "bob",
@@ -869,7 +871,7 @@ def _render_workbench_html(report: dict[str, Any]) -> str:
 def run_five_act_mvp_demo(
     runtime_dir: Path | None = None, output_html: Path | None = None
 ) -> dict[str, Any]:
-    """Execute full 5-Act offline MVP showcase across 2 business families + API V1->V2 drift ($0)."""
+    """Execute full 5-Act offline MVP showcase for transfer and commerce with V1->V2 drift ($0)."""
     managed_tmp = tempfile.TemporaryDirectory(prefix="pf_5acts_") if runtime_dir is None else None
     root = Path(managed_tmp.name) if managed_tmp is not None else Path(runtime_dir)
     root.mkdir(parents=True, exist_ok=True)

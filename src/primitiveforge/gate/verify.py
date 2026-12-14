@@ -28,6 +28,8 @@ from primitiveforge.domain.contracts import (
     is_approved_business_error,
 )
 
+from primitiveforge.gate.properties import CHECKS, check_transition
+
 MAX_EXACT_MCNEMAR_N = 100_000
 
 APPROVED_BLIND_SUMMARY_KEYS_V2 = frozenset(
@@ -209,6 +211,9 @@ def check_independent_business_properties(task: TaskCard, obs: Observation) -> l
         failures.append(f"property_infra_failure:{obs.error_type or 'timeout'}")
         return failures
 
+    if task.family in CHECKS:
+        return check_transition(task,obs)
+
     if not obs.ok:
         if obs.state_digest != obs.before_state_digest:
             failures.append("property_failure_mutated_state")
@@ -226,7 +231,7 @@ def check_independent_business_properties(task: TaskCard, obs: Observation) -> l
         from_acc = str(params["from_account"])
         to_acc = str(params["to_account"])
         transfer_id = str(params["transfer_id"])
-        if task.eco_version == "eco-v2":
+        if task.eco_version in ("eco-v2", "eco-v3"):
             money = params.get("money", {})
             req_amount = int(money.get("minor", 0)) if isinstance(money, Mapping) else 0
             req_cur = str(money.get("currency", "")) if isinstance(money, Mapping) else ""
@@ -692,6 +697,8 @@ def verify_candidate(
             or idempotency_replay.error_type != actual.error_type
         ):
             reasons.append("idempotency_replay_failed")
+        elif canonical_json(deep_thaw(idempotency_replay.return_value)) != canonical_json(deep_thaw(actual.return_value)):
+            reasons.append("idempotency_replay_unstable_return")
         elif idempotency_replay.state_digest != actual.state_digest:
             reasons.append("idempotency_replay_mutated_state")
         elif idempotency_replay.mutated_tables or idempotency_replay.write_count != 0:

@@ -5,7 +5,7 @@ Architectural invariants:
 - Fixes PF-04: transfer_id / settlement_id are strictly intent-bound (same ID + conflicting
   payload raises ConflictError with zero writes; same ID + same intent replays stably without
   double-settling or side effects).
-- Independently implements both business task families (transfer+refund & cross-currency settlement).
+- Independently implements all six business task families.
 """
 
 from __future__ import annotations
@@ -14,6 +14,12 @@ import json
 import sqlite3
 import sys
 from typing import Any
+
+
+from primitiveforge.domain.business import (
+    INVENTORY, COUPON, SHIPMENT, SUBSCRIPTION, validate_task, AccountNotFoundError,
+    InsufficientInventoryError, CouponInvalidError, SubscriptionStateError, InvalidInputError,
+)
 
 
 class ConflictError(Exception):
@@ -25,7 +31,7 @@ class InsufficientFundsError(Exception):
 
 
 def _parse_transfer_amount(params: dict[str, Any], eco_version: str) -> tuple[int, str]:
-    if eco_version == "eco-v2":
+    if eco_version in ("eco-v2", "eco-v3"):
         money = params.get("money")
         if not isinstance(money, dict):
             raise ValueError("eco-v2 requires structured money={minor, currency}")
@@ -260,6 +266,159 @@ def _execute_cross_currency_order_reconcile(
         raise
 
 
+def _fulfill(db, p):
+    key, sku = p["fulfillment_id"], p["sku"]
+    qty, unit = (
+        (p["quantity_spec"]["units"], p["quantity_spec"]["unit_code"])
+        if "quantity_spec" in p
+        else (p["qty"], "EA")
+    )
+    record = (key, sku, p["customer_id"], qty, unit, "FULFILLED")
+    prior = db.execute("SELECT * FROM fulfillments WHERE fulfillment_id=?", (key,)).fetchone()
+    if prior and prior != record:
+        raise ConflictError(key)
+    if not prior:
+        item = db.execute(
+            "SELECT available_qty FROM inventory_items WHERE sku=?", (sku,)
+        ).fetchone()
+        holds = db.execute(
+            "SELECT hold_id,qty FROM inventory_holds WHERE status='EXPIRED' AND sku=?", (sku,)
+        ).fetchall()
+        if not item or item[0] + sum(q for _, q in holds) < qty:
+            raise InsufficientInventoryError(sku)
+        remaining = item[0] - qty
+        for hold, q in holds:
+            remaining += q
+            db.execute("UPDATE inventory_holds SET status='RELEASED' WHERE hold_id=?", (hold,))
+        db.execute("UPDATE inventory_items SET available_qty=? WHERE sku=?", (remaining, sku))
+        db.execute("INSERT INTO fulfillments VALUES (?,?,?,?,?,?)", record)
+    return {"status": "FULFILLED", "fulfillment_id": key, "qty": qty, "unit_code": unit}
+
+
+def _journal(db, key, prior, payer, recipient, amount, kind):
+    entry = db.execute("SELECT * FROM ledger_entries WHERE entry_id=?", (key,)).fetchone()
+    if prior:
+        if entry != (key, payer, recipient, amount, kind, "USD"):
+            raise ConflictError(key)
+        return
+    if entry:
+        raise ConflictError(key)
+    balances = dict(db.execute("SELECT account_id,balance_cents FROM accounts"))
+    if payer not in balances or recipient not in balances:
+        raise AccountNotFoundError(key)
+    if amount < 0 or payer == recipient:
+        raise InvalidInputError(key)
+    if balances[payer] < amount:
+        raise InsufficientFundsError(key)
+    db.executemany(
+        "UPDATE accounts SET balance_cents=? WHERE account_id=?",
+        [(balances[payer] - amount, payer), (balances[recipient] + amount, recipient)],
+    )
+    db.execute(
+        "INSERT INTO ledger_entries VALUES (?,?,?,?,?,?)",
+        (key, payer, recipient, amount, kind, "USD"),
+    )
+
+
+def _checkout(db, p):
+    key, code, gross = p["checkout_id"], p["coupon_code"], p["gross_cents"]
+    buyer, seller = p["customer_id"], p["merchant_id"]
+    prior = db.execute("SELECT * FROM checkout_payments WHERE checkout_id=?", (key,)).fetchone()
+    used = db.execute("SELECT * FROM coupon_redemptions WHERE checkout_id=?", (key,)).fetchone()
+    if used:
+        discount = used[3]
+        if used != (key, code, buyer, discount, gross, seller):
+            raise ConflictError(key)
+    else:
+        if prior or db.execute("SELECT 1 FROM ledger_entries WHERE entry_id=?", (key,)).fetchone():
+            raise ConflictError(key)
+        coupon = db.execute("SELECT * FROM coupons WHERE coupon_code=?", (code,)).fetchone()
+        if not coupon or coupon[6] != "ACTIVE" or coupon[5] >= coupon[4] or gross < coupon[3]:
+            raise CouponInvalidError(code)
+        if coupon[1] == "PCT_BPS":
+            discount = divmod(gross * coupon[2], 10000)[0]
+        elif coupon[1] == "FLAT":
+            discount = min(gross, coupon[2])
+        else:
+            raise CouponInvalidError(code)
+        if not 0 <= discount <= gross:
+            raise CouponInvalidError(code)
+    net = gross - discount
+    payment = (key, buyer, seller, gross, discount, net, code)
+    if prior and prior != payment:
+        raise ConflictError(key)
+    _journal(db, key, prior, buyer, seller, net, "CHECKOUT")
+    if not used:
+        db.execute(
+            "INSERT INTO coupon_redemptions VALUES (?,?,?,?,?,?)",
+            (key, code, buyer, discount, gross, seller),
+        )
+        db.execute("UPDATE coupons SET uses_count=uses_count+1 WHERE coupon_code=?", (code,))
+    if not prior:
+        db.execute("INSERT INTO checkout_payments VALUES (?,?,?,?,?,?,?)", payment)
+    return {"checkout_id": key, "discount_cents": discount, "net_cents": net}
+
+
+def _compensate(db, p):
+    key, buyer, carrier = p["claim_id"], p["customer_id"], p["carrier_id"]
+    prior = db.execute("SELECT * FROM compensation_claims WHERE claim_id=?", (key,)).fetchone()
+    if prior:
+        if prior[1:3] != (buyer, carrier):
+            raise ConflictError(key)
+        total, n = prior[3:]
+    else:
+        rows = db.execute(
+            "SELECT * FROM shipments WHERE carrier_id=? AND customer_id=?", (carrier, buyer)
+        )
+        eligible = {
+            r[0]: r[6] for r in rows if r[7] == "DELAYED" and r[8] == "PENDING" and r[4] >= r[5]
+        }
+        total, n = sum(eligible.values()), len(eligible)
+    _journal(db, key, prior, carrier, buyer, total, "SLA_COMP")
+    if not prior:
+        db.execute(
+            "INSERT INTO compensation_claims VALUES (?,?,?,?,?)", (key, buyer, carrier, total, n)
+        )
+        for shipment in eligible:
+            db.execute("UPDATE shipments SET comp_status='PAID' WHERE shipment_id=?", (shipment,))
+    return {"claim_id": key, "total_comp_cents": total, "shipment_count": n}
+
+
+def _cancel(db, p):
+    key, sub = p["cancel_id"], p["subscription_id"]
+    reason, actor = (
+        (p["reason_code"], "")
+        if "reason_code" in p
+        else (p["cancellation_meta"]["code"], p["cancellation_meta"]["initiated_by"])
+    )
+    prior = db.execute(
+        "SELECT * FROM subscription_cancellations WHERE cancel_id=?", (key,)
+    ).fetchone()
+    if prior:
+        if prior[1] != sub or prior[-2:] != (reason, actor):
+            raise ConflictError(key)
+        buyer, seller, refund = prior[2:5]
+    else:
+        if db.execute("SELECT 1 FROM ledger_entries WHERE entry_id=?", (key,)).fetchone():
+            raise ConflictError(key)
+        row = db.execute("SELECT * FROM subscriptions WHERE subscription_id=?", (sub,)).fetchone()
+        if not row or row[-1] != "ACTIVE":
+            raise SubscriptionStateError(sub)
+        buyer, seller, price, elapsed, period = row[1:6]
+        refund = price - (price * elapsed + period - 1) // period
+    _journal(db, key, prior, seller, buyer, refund, "SUB_REFUND")
+    if not prior:
+        db.execute(
+            "INSERT INTO subscription_cancellations VALUES (?,?,?,?,?,?,?)",
+            (key, sub, buyer, seller, refund, reason, actor),
+        )
+        db.execute("UPDATE subscriptions SET status='CANCELLED' WHERE subscription_id=?", (sub,))
+    return {"cancel_id": key, "refund_cents": refund}
+
+
+ORACLES = {INVENTORY: _fulfill, COUPON: _checkout, SHIPMENT: _compensate, SUBSCRIPTION: _cancel}
+
+
 def main() -> int:
     raw = json.loads(sys.stdin.read())
     task = raw["task"]
@@ -270,7 +429,12 @@ def main() -> int:
 
     conn = sqlite3.connect(db_path, isolation_level=None)
     try:
-        if family == "transfer_with_refund_reconcile":
+        if family in ORACLES:
+            validate_task(family, params, eco_version)
+            conn.execute("BEGIN IMMEDIATE")
+            result = ORACLES[family](conn, params)
+            conn.commit()
+        elif family == "transfer_with_refund_reconcile":
             result = _execute_transfer_with_refund_reconcile(conn, params, eco_version)
         elif family == "cross_currency_order_reconcile":
             result = _execute_cross_currency_order_reconcile(conn, params)
@@ -281,6 +445,7 @@ def main() -> int:
             json.dumps(
                 {
                     "ok": True,
+                    "write_count": conn.total_changes,
                     "return_value": result,
                     "error_type": None,
                     "error_message": None,
@@ -291,10 +456,13 @@ def main() -> int:
         )
         return 0
     except Exception as exc:
+        if conn.in_transaction:
+            conn.rollback()
         print(
             json.dumps(
                 {
                     "ok": False,
+                    "write_count": conn.total_changes,
                     "return_value": None,
                     "error_type": type(exc).__name__,
                     "error_message": str(exc),

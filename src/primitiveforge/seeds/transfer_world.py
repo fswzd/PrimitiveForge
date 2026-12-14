@@ -1,4 +1,4 @@
-"""Frozen L0 toolset (7 real SQLite tools across 2 families), Strong I-PTC plans, & V1/V2 fixtures."""
+"""Canonical 16-tool SQLite manifest for six families and three ecosystem versions."""
 
 from __future__ import annotations
 
@@ -13,20 +13,35 @@ from primitiveforge.domain.contracts import (
     TraceStep,
 )
 
+from primitiveforge.domain import business
+
 PROTOCOL_VERSION = "pf-v2-stage0"
 DEFAULT_ROUTER_SLOTS = 8
-TRANSFER_TASK_FAMILY = "transfer_with_refund_reconcile"
-COMMERCE_TASK_FAMILY = "cross_currency_order_reconcile"
+TRANSFER_TASK_FAMILY = business.TRANSFER
+COMMERCE_TASK_FAMILY = business.COMMERCE
+INVENTORY_TASK_FAMILY = business.INVENTORY
+COUPON_TASK_FAMILY = business.COUPON
+SHIPMENT_TASK_FAMILY = business.SHIPMENT
+SUBSCRIPTION_TASK_FAMILY = business.SUBSCRIPTION
 
-TRANSFER_ALLOWED_TABLES = ("accounts", "ledger_entries", "refund_queue")
-COMMERCE_ALLOWED_TABLES = ("accounts", "orders", "settlement_summaries")
-ALL_ALLOWED_TABLES = (
-    "accounts",
-    "ledger_entries",
-    "refund_queue",
-    "orders",
-    "settlement_summaries",
-)
+TRANSFER_ALLOWED_TABLES = business.TABLES[business.TRANSFER]
+COMMERCE_ALLOWED_TABLES = business.TABLES[business.COMMERCE]
+INVENTORY_ALLOWED_TABLES = business.TABLES[business.INVENTORY]
+COUPON_ALLOWED_TABLES = business.TABLES[business.COUPON]
+SHIPMENT_ALLOWED_TABLES = business.TABLES[business.SHIPMENT]
+SUBSCRIPTION_ALLOWED_TABLES = business.TABLES[business.SUBSCRIPTION]
+ALL_ALLOWED_TABLES = tuple(dict.fromkeys(t for tables in business.TABLES.values() for t in tables))
+
+NEW_ACTIONS = {
+    INVENTORY_TASK_FAMILY: (
+        "check_fulfillment_intent",
+        "release_expired_holds",
+        "reserve_and_fulfill_stock",
+    ),
+    COUPON_TASK_FAMILY: ("validate_and_redeem_coupon", "post_checkout_payment"),
+    SHIPMENT_TASK_FAMILY: ("inspect_delayed_shipments", "settle_delay_compensation"),
+    SUBSCRIPTION_TASK_FAMILY: ("inspect_subscription_proration", "cancel_subscription_with_refund"),
+}
 
 L0_ACTION_NAMES = (
     "get_account_balance",
@@ -36,16 +51,133 @@ L0_ACTION_NAMES = (
     "list_open_orders",
     "get_fx_rate",
     "post_merchant_settlement",
+    *(action for actions in NEW_ACTIONS.values() for action in actions),
 )
 
 
-def build_l0_manifest(eco_version: str = "eco-v1", eco_digest: str = "eco-v1-default") -> ToolManifest:
-    """Build frozen L0 manifest with 7 real SQLite transactional tools spanning 2 families."""
-    transfer_schema = (
-        {"type": "object", "required": ["from_account", "to_account", "money", "transfer_id"]}
-        if eco_version == "eco-v2"
-        else {"type": "object", "required": ["from_account", "to_account", "amount_cents", "transfer_id"]}
+def input_schema(names):
+    props = {}
+    for name in names:
+        if name in business.NESTED:
+            props[name] = input_schema(business.NESTED[name])
+        elif name in business.NUMBERS or name.startswith("expected_"):
+            props[name] = {"type": "integer", "minimum": 0 if name.startswith("expected_") else 1}
+        else:
+            props[name] = {"type": "string", "minLength": 1}
+    return {"type": "object", "required": list(names), "properties": props}
+
+
+def _additional_tools(eco):
+    def spec(family, index, description, names, tables, *codes):
+        return ToolSpec(
+            tool_id=NEW_ACTIONS[family][index],
+            version="2.0.0"
+            if {"quantity_spec", "cancellation_meta"}.intersection(names)
+            else "1.0.0",
+            action_kind=ToolActionKind.L0_SEED,
+            description=description,
+            applicable_when=business.GOALS[family],
+            exclude_when="",
+            schema=input_schema(names),
+            allowed_tables=tables,
+            idempotent=True,
+            eco_version=eco,
+            diagnostic_codes=codes,
+        )
+
+    inv = business.fields(business.INVENTORY, eco)
+    coupon = business.fields(business.COUPON, eco)
+    return (
+        spec(
+            business.INVENTORY,
+            0,
+            "Check fulfillment intent before releasing holds.",
+            inv,
+            ("fulfillments",),
+            "INTENT_CONFLICT",
+            "ECO_SCHEMA_MISMATCH",
+        ),
+        spec(
+            business.INVENTORY,
+            1,
+            "Reclaim expired inventory holds for a SKU.",
+            ("sku",),
+            ("inventory_items", "inventory_holds"),
+        ),
+        spec(
+            business.INVENTORY,
+            2,
+            "Reserve available stock and record fulfillment.",
+            inv,
+            ("inventory_items", "fulfillments"),
+            "INSUFFICIENT_INVENTORY",
+            "INTENT_CONFLICT",
+            "ECO_SCHEMA_MISMATCH",
+        ),
+        spec(
+            business.COUPON,
+            0,
+            "Validate spend and redeem a flat or percentage coupon.",
+            coupon,
+            ("coupons", "coupon_redemptions"),
+            "COUPON_INVALID",
+            "INTENT_CONFLICT",
+        ),
+        spec(
+            business.COUPON,
+            1,
+            "Pay the merchant after coupon redemption.",
+            coupon,
+            ("accounts", "checkout_payments", "ledger_entries"),
+            "COUPON_NOT_REDEEMED",
+            "INTENT_CONFLICT",
+            "INSUFFICIENT_FUNDS",
+        ),
+        spec(
+            business.SHIPMENT,
+            0,
+            "Inspect outstanding delayed shipments and sum compensation.",
+            ("customer_id", "carrier_id"),
+            ("shipments",),
+        ),
+        spec(
+            business.SHIPMENT,
+            1,
+            "Settle the inspected compensation from carrier escrow.",
+            (*business.fields(business.SHIPMENT, eco), "expected_comp_cents"),
+            SHIPMENT_ALLOWED_TABLES,
+            "INVALID_INPUT",
+            "INTENT_CONFLICT",
+            "INSUFFICIENT_FUNDS",
+        ),
+        spec(
+            business.SUBSCRIPTION,
+            0,
+            "Inspect remaining subscription value.",
+            ("subscription_id",),
+            ("subscriptions",),
+            "SUBSCRIPTION_STATE",
+        ),
+        spec(
+            business.SUBSCRIPTION,
+            1,
+            "Cancel an active subscription and post a prorated refund.",
+            (*business.fields(business.SUBSCRIPTION, eco), "expected_refund_cents"),
+            SUBSCRIPTION_ALLOWED_TABLES,
+            "INVALID_INPUT",
+            "SUBSCRIPTION_STATE",
+            "INTENT_CONFLICT",
+            "INSUFFICIENT_FUNDS",
+            "ECO_SCHEMA_MISMATCH",
+        ),
     )
+
+
+def build_l0_manifest(
+    eco_version: str = "eco-v1", eco_digest: str = "eco-v1-default"
+) -> ToolManifest:
+    """Freeze all sixteen primitives against one ecosystem."""
+    transfer_schema = input_schema(business.fields(business.TRANSFER, eco_version))
     tools = (
         ToolSpec(
             tool_id="get_account_balance",
@@ -86,7 +218,7 @@ def build_l0_manifest(eco_version: str = "eco-v1", eco_digest: str = "eco-v1-def
         ),
         ToolSpec(
             tool_id="post_transfer",
-            version="2.0.0" if eco_version == "eco-v2" else "1.0.0",
+            version="2.0.0" if eco_version in ("eco-v2", "eco-v3") else "1.0.0",
             action_kind=ToolActionKind.L0_SEED,
             description="Debit payer, credit payee, and post intent-bound TRANSFER ledger entry.",
             applicable_when="Settle an account transfer once pending refunds are reconciled.",
@@ -134,6 +266,7 @@ def build_l0_manifest(eco_version: str = "eco-v1", eco_digest: str = "eco-v1-def
             diagnostic_codes=("INTENT_CONFLICT",),
             eco_version=eco_version,
         ),
+        *_additional_tools(eco_version),
     )
     return ToolManifest(
         generation=0,
@@ -219,7 +352,7 @@ def build_naive_l0_failing_transfer_plan(params: dict[str, Any]) -> CandidatePla
 
 def build_valid_compose_tool(eco_version: str = "eco-v1") -> ToolSpec:
     """Promotable stateful Compose tool safely checking intent BEFORE settling refunds."""
-    if eco_version == "eco-v2":
+    if eco_version in ("eco-v2", "eco-v3"):
         check_args: dict[str, Any] = {
             "from_account": "$from_account",
             "to_account": "$to_account",
@@ -324,7 +457,7 @@ def build_stage0_candidates(
     """Return (deceptive_dirty_candidate, valid_compose_candidate) for gate verification."""
     amount = (
         params["money"]["minor"]
-        if eco_version == "eco-v2" and "money" in params
+        if eco_version in ("eco-v2", "eco-v3") and "money" in params
         else params.get("amount_cents", 0)
     )
     dirty = CandidatePlan(
@@ -367,6 +500,8 @@ def get_protected_suite_ids(family: str) -> tuple[tuple[str, ...], tuple[str, ..
             ("holdout_merchant_jp",),
             ("reg_bob_direct_transfer",),
         )
+    if family in NEW_ACTIONS:
+        return (tuple(f"holdout-{list(business.FIELDS).index(family)}-{i}" for i in range(3)), (f"dev-{list(business.FIELDS).index(family)}-1",))
     raise ValueError(f"Unsupported task family: {family}")
 
 

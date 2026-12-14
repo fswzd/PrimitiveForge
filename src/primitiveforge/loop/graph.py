@@ -480,7 +480,7 @@ def analyze_eco_drift(
     manifest: ToolManifest,
     graph: GraphView,
 ) -> DriftImpact:
-    """Detect V1 -> V2 API changes and compute directional impact closure of affected tools (ADR-011).
+    """Detect ecosystem API changes and compute directional impact closure of affected tools (ADR-011).
 
     Directional propagation:
     - CONTAINS (parent -> dependency): propagate REVERSE (dep -> parent) so wrappers over a broken

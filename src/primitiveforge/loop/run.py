@@ -22,15 +22,11 @@ from primitiveforge.domain.contracts import (
     ToolSpec,
 )
 
+from primitiveforge.domain.business import GOALS, TABLES, validate_task
+
 REGISTERED_TASK_FAMILIES = {
-    "transfer_with_refund_reconcile": {
-        "allowed_write_tables": ("accounts", "ledger_entries", "refund_queue"),
-        "public_goal": "Reconcile pending refunds and settle the requested account transfer safely",
-    },
-    "cross_currency_order_reconcile": {
-        "allowed_write_tables": ("accounts", "orders", "settlement_summaries"),
-        "public_goal": "Compute cross-currency net USD settlement for open merchant orders",
-    },
+    family: {"allowed_write_tables": tables, "public_goal": GOALS[family]}
+    for family,tables in TABLES.items()
 }
 
 
@@ -78,28 +74,10 @@ def compile_task_card(
     if spec is None:
         raise TaskCompilationError(f"Unregistered task family: {family}")
 
-    if family == "transfer_with_refund_reconcile":
-        for req in ("from_account", "to_account", "transfer_id"):
-            if req not in params:
-                raise TaskCompilationError(f"Missing required param '{req}' for {family}")
-        if eco_version == "eco-v2":
-            money = params.get("money")
-            if not isinstance(money, Mapping) or "minor" not in money or "currency" not in money:
-                raise TaskCompilationError("eco-v2 transfer requires money={minor, currency}")
-            amount = money["minor"]
-        else:
-            if "amount_cents" not in params:
-                raise TaskCompilationError("eco-v1 transfer requires amount_cents")
-            amount = params["amount_cents"]
-        if not isinstance(amount, int) or isinstance(amount, bool) or amount <= 0:
-            raise TaskCompilationError("transfer amount must be a positive integer")
-        if str(params["from_account"]) == str(params["to_account"]):
-            raise TaskCompilationError("from_account and to_account must be distinct")
-
-    elif family == "cross_currency_order_reconcile":
-        for req in ("merchant_id", "settlement_id"):
-            if req not in params:
-                raise TaskCompilationError(f"Missing required param '{req}' for {family}")
+    try:
+        validate_task(family, params, eco_version)
+    except ValueError as exc:
+        raise TaskCompilationError(str(exc)) from exc
 
     return TaskCard(
         task_id=task_id,

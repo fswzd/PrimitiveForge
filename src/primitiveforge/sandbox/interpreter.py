@@ -28,6 +28,9 @@ from primitiveforge.domain.contracts import (
     deep_thaw,
 )
 
+from primitiveforge.domain.business import ConflictError, InsufficientFundsError
+from primitiveforge.sandbox.business import ACTIONS, diagnostic
+
 REGISTERED_ACTIONS = frozenset(
     {
         "get_account_balance",
@@ -37,6 +40,7 @@ REGISTERED_ACTIONS = frozenset(
         "list_open_orders",
         "get_fx_rate",
         "post_merchant_settlement",
+        *ACTIONS,
         "fake_settled_noop",
     }
 )
@@ -48,14 +52,6 @@ MAX_OUTPUT_BYTES = 65536
 
 class SandboxPolicyError(Exception):
     """Raised when a candidate plan or execution grant violates sandbox policy."""
-
-
-class ConflictError(Exception):
-    """Raised when a business ID is reused with conflicting intent (PF-04)."""
-
-
-class InsufficientFundsError(Exception):
-    """Raised when payer balance is below requested transfer amount."""
 
 
 def _resolve_template_value(value: Any, bindings: Mapping[str, Any]) -> Any:
@@ -436,7 +432,7 @@ def _act_get_account_balance(conn: sqlite3.Connection, args: dict[str, Any]) -> 
 
 
 def _parse_transfer_args(args: dict[str, Any], eco_version: str) -> tuple[int, str]:
-    if eco_version == "eco-v2":
+    if eco_version in ("eco-v2", "eco-v3"):
         money = args.get("money")
         if not isinstance(money, dict):
             raise ValueError("eco-v2 requires structured money={minor, currency}")
@@ -730,6 +726,8 @@ def _act_fake_settled_noop(args: dict[str, Any]) -> dict[str, Any]:
 def _dispatch_primitive(
     conn: sqlite3.Connection, action: str, args: dict[str, Any], eco_version: str
 ) -> dict[str, Any]:
+    if action in ACTIONS:
+        return ACTIONS[action](conn, args, eco_version)
     if action == "get_account_balance":
         return _act_get_account_balance(conn, args)
     if action == "check_transfer_intent":
@@ -752,6 +750,9 @@ def _dispatch_primitive(
 def _build_diagnostic(exc: Exception) -> dict[str, Any]:
     name = type(exc).__name__
     msg = str(exc)
+    detail = diagnostic(exc)
+    if detail:
+        return detail
     if msg == "InsufficientFunds":
         return {
             "code": "INSUFFICIENT_FUNDS",
@@ -873,22 +874,24 @@ def main() -> int:
     try:
         conn.execute("BEGIN IMMEDIATE;")
         last_result = _execute_steps(conn, steps, session_vars, eco_version, max_var_bytes, counter)
-        conn.execute("COMMIT;")
         write_count = conn.total_changes - before_changes
-        _emit_bounded_json(
-            {
-                "ok": True,
-                "return_value": last_result,
-                "error_type": None,
-                "error_message": None,
-                "timed_out": False,
-                "child_pid": os.getpid(),
-                "visible_env_keys": sorted(os.environ.keys()),
-                "primitive_calls_used": counter[0],
-                "write_count": write_count,
-                "diagnostic": None,
-            }
-        )
+        success = {
+            "ok": True,
+            "return_value": last_result,
+            "error_type": None,
+            "error_message": None,
+            "timed_out": False,
+            "child_pid": os.getpid(),
+            "visible_env_keys": sorted(os.environ.keys()),
+            "primitive_calls_used": counter[0],
+            "write_count": write_count,
+            "diagnostic": None,
+        }
+        if len(json.dumps(success).encode("utf8")) > MAX_OUTPUT_BYTES:
+            conn.execute("ROLLBACK;")
+        else:
+            conn.execute("COMMIT;")
+        _emit_bounded_json(success)
         return 0
     except Exception as exc:
         # P1-03 FIX: Capture real pre-rollback write count instead of masking with hardcoded 0!
