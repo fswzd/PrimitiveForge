@@ -28,8 +28,23 @@ python -m primitiveforge.cli preflight
 python -m pytest -q
 python -m primitiveforge.cli verify-stage0
 python -m primitiveforge.cli demo-5acts --output-html .primitiveforge_runtime/workbench.html
+python -m primitiveforge.cli run-pilot --runtime-dir .primitiveforge_runtime/pilot-01 --mode offline_replay --rounds 1 --seed 42 --output-json .primitiveforge_runtime/pilot-01/pilot_report.json
 ```
 
 运行完 `demo-5acts` 后，用浏览器直接打开 `.primitiveforge_runtime/workbench.html` 即可查看五幕演示结果、工具依赖热力图、四级体检门控与 API V1→V2 漂移自愈证据。
 
 开发兼容 Windows + Python 3.13。正式验收使用 WSL2 Ubuntu + Python 3.12，快照放在 Linux 文件系统。
+
+## 五臂先导实验
+
+`run-pilot` 默认离线运行。每次实验使用新目录，已有启动标记或实验数据库时拒绝重跑。五臂从相同的 L0、epoch 1 和冷快照开始，分别保存发布账本。强 L0 保持不变，另外四臂按失败聚类、批量抽样、真图和保度打乱图选择缺口。开发轨迹包含一次把延迟货件数量误作赔偿金额的实测探测。默认每轮最多提议两个工具，每个工具最多修复一次，可通过 `--proposals-per-round` 和 `--max-repair-attempts` 调整。
+
+离线脚本先省略最后一步写入，收到门禁反馈后补全。四层门禁验证公开入口、独立业务性质、幂等、同族三道留出题和父版本回归。脚本用于检验修复流程，不能据此推断模型的自主编程能力。
+
+五份清单全部冻结后，评测端才构造封存集。每臂每题只评一次，统一按公开目标选前 8 个工具。入选的组合工具须匹配输入字段，否则回退到同一强 I-PTC L0 策略。报告中 `arms` 下的 `evolution` 仅含开发统计，`blind_summary` 仅含通过 v2 校验的配对与分层汇总。强 L0 的结果复用于所有配对。按[信号规则](docs/signals.md)读取 `decision`，先导结果仅用于决定是否申请独立确认实验。
+
+### 显式启用付费合成
+
+仅 `run-pilot` 支持同时指定 `--mode live_api --unlock-live --budget-cap-microusd N --pricing-json PATH`。上限 N 必须为正整数，单位为微美元。密钥从 `PF_API_KEY` 或 `OPENAI_API_KEY` 读取。定价 JSON 必须提供 `model`、`input_microusd_per_1k`、`output_microusd_per_1k` 和 `max_output_tokens`，可指定 HTTPS `base_url` 和 `timeout_sec`。运行前核对提供商费率和端点。
+
+所有合成请求共用 `budget.sqlite3`。每次发送先预留，再原子获取一次发送权。响应不明时保留预留款并中止，超额时全额入账并冻结。请保留原账本核对费用。阶段 0 始终锁定实时传输。

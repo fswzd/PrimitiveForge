@@ -8,18 +8,32 @@ from __future__ import annotations
 import argparse
 import html
 import json
-from pathlib import Path
+import os
 import platform
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import datetime, timezone
+from itertools import count
+from pathlib import Path
 from typing import Any
 
+from primitiveforge.adapters.live import (
+    AutonomousToolProposer,
+    ModelPricing,
+    ProposalParseError,
+    build_live_transport,
+)
 from primitiveforge.adapters.replay import (
     OfflineReplayAdapter,
     ReplayScript,
+    Stage0LiveTransportBlockedError,
     build_evolved_manifest,
 )
+from primitiveforge.domain import business
 from primitiveforge.domain.contracts import (
     AdapterMode,
+    BudgetReservation,
     CandidatePlan,
     CaseEvidence,
     ContractVerdict,
@@ -30,34 +44,40 @@ from primitiveforge.domain.contracts import (
     Observation,
     PlanStep,
     PromotionRequest,
+    ReservationStatus,
     SandboxBackend,
     TaskCard,
     ToolActionKind,
     ToolManifest,
     ToolSpec,
+    TraceStep,
     canonical_digest,
     is_approved_business_error,
 )
 from primitiveforge.gate.verify import (
     exact_mcnemar_p_value,
+    validate_blind_disclosure_v2,
     verify_candidate,
     verify_evidence_bundle,
 )
 from primitiveforge.ledger.sqlite import SqliteLedger
+from primitiveforge.loop.evolve import EvolutionArmConfig, run_autonomous_evolution_arm
 from primitiveforge.loop.graph import (
     analyze_eco_drift,
     build_graph_view,
     propose_gaps,
     shuffle_graph_preserving_degrees,
 )
+from primitiveforge.loop.pilot import build_paired_blind_disclosure, evaluate_pilot_decision_signals
 from primitiveforge.loop.run import compile_task_card
 from primitiveforge.router.select import select_tools
-from primitiveforge.sandbox.interpreter import run_candidate_isolated
+from primitiveforge.sandbox.interpreter import SandboxPolicyError, run_candidate_isolated
+from primitiveforge.seeds import benchmark_suite as suite
 from primitiveforge.seeds.transfer_world import (
     ALL_ALLOWED_TABLES,
-    COMMERCE_ALLOWED_TABLES,
     COMMERCE_TASK_FAMILY,
     L0_ACTION_NAMES,
+    NEW_ACTIONS,
     PROTOCOL_VERSION,
     TRANSFER_ALLOWED_TABLES,
     TRANSFER_TASK_FAMILY,
@@ -76,6 +96,7 @@ from primitiveforge.seeds.transfer_world import (
 from primitiveforge.world.snapshots import (
     build_eco_v1_snapshot,
     build_eco_v2_snapshot,
+    build_eco_v3_snapshot,
     clone_snapshot,
     create_transfer_world_snapshot,
     diff_mutated_tables,
@@ -1263,6 +1284,361 @@ def run_five_act_mvp_demo(
             managed_tmp.cleanup()
 
 
+class LedgerBudgetGate:
+    def __init__(self, ledger: SqliteLedger):
+        self.ledger = ledger
+
+    def reserve_call(
+        self,
+        reservation_id: str,
+        role: str,
+        worst_case_microusd: int,
+        pricing_digest: str,
+        created_at: str,
+        *,
+        request_digest: str,
+    ) -> BudgetReservation:
+        return self.ledger.reserve_call(
+            reservation_id,
+            role,
+            worst_case_microusd,
+            pricing_digest,
+            created_at,
+            request_digest=request_digest,
+        )
+
+    def acquire_dispatch(self, reservation_id: str, updated_at: str) -> bool:
+        return self.ledger.acquire_dispatch(reservation_id, updated_at)
+
+    def settle_call(
+        self,
+        reservation_id: str,
+        actual_microusd: int,
+        status: ReservationStatus,
+        updated_at: str,
+        *,
+        zero_charge_proof_id: str | None = None,
+    ) -> BudgetReservation:
+        return self.ledger.settle_call(
+            reservation_id,
+            actual_microusd,
+            status,
+            updated_at,
+            zero_charge_proof_id=zero_charge_proof_id,
+        )
+
+
+class _ScriptedRepair:
+    def propose(self, *, system_prompt: str, user_prompt: str) -> dict[str, Any]:
+        context = json.loads(user_prompt)
+        family = next(f for f, goal in business.GOALS.items() if goal == context["public_goal"])
+        tool = suite.build_valid_compose_tool_for_family(family, context["eco_version"])
+        # The first implementation inspects state but omits the final write.
+        if not context["prior_rejection_reasons"]:
+            tool = replace(tool, composed_steps=tool.composed_steps[:-1])
+        return dict(
+            tool_spec=tool.to_dict(),
+            candidate_plan=dict(steps=[PlanStep(tool.tool_id).to_dict()]),
+            rationale="Restore the final operation after a contract mismatch"
+            if context["prior_rejection_reasons"]
+            else "Inspect only",
+        )
+
+
+def _pilot_grant(task):
+    return ExecutionGrant(
+        SandboxBackend.CONSTRAINED_INTERPRETER,
+        L0_ACTION_NAMES,
+        task.allowed_write_tables,
+        eco_version=task.eco_version,
+    )
+
+
+def _entry(tool, task):
+    return CandidatePlan("entry", tool.action_kind, (PlanStep(tool.tool_id, task.params),), tool)
+
+
+def _pilot_plan(manifest, task):
+    menu, _ = select_tools(manifest, task.public_goal, slot_limit=8)
+    for tool in menu:
+        required = tool.schema.get("required", ())
+        if tool.composed_steps and required and set(required) <= task.params.keys():
+            return _entry(tool, task)
+    return suite.build_strong_iptc_l0_plan_for_family(task.family, task.params)
+
+
+def _pilot_evaluator(dev, holdouts, db):
+    def evaluate(parent, epoch, task, plan):
+        tool = plan.proposed_tool
+        if any(t.tool_id == tool.tool_id for t in parent.tools):
+            return None
+        required = tool.schema.get("required")
+        if (
+            not isinstance(required, tuple)
+            or not all(isinstance(x, str) for x in required)
+            or set(required) != set(business.fields(task.family, task.eco_version))
+        ):
+            return None
+        target = build_evolved_manifest(parent, tool)
+        cases = [(t.task_id, t, _entry(tool, t)) for t in holdouts if t.family == task.family]
+        reg = [t for t in dev if t.family == task.family][1]
+        regressions = [(reg.task_id, reg, _entry(tool, reg), _pilot_plan(parent, reg))]
+        try:
+            with tempfile.TemporaryDirectory() as work:
+                intent, bundle, verdict = evaluate_target_manifest_four_tier(
+                    parent_manifest=parent,
+                    expected_epoch=epoch,
+                    target_manifest=target,
+                    candidate=_entry(tool, task),
+                    public_entry_tool_id=tool.tool_id,
+                    primary_task=task,
+                    holdout_tasks=cases,
+                    regression_tasks=regressions,
+                    grant=_pilot_grant(task),
+                    seed_db_path=db,
+                    work_root=Path(work),
+                )
+        except SandboxPolicyError:
+            return None
+        return PromotionRequest(
+            task.task_id,
+            epoch,
+            parent.digest,
+            target,
+            verdict,
+            datetime.now(timezone.utc).isoformat(),
+            intent,
+            bundle,
+        )
+
+    return evaluate
+
+
+def _pilot_development(dev, l0, db):
+    # One feasible path per goal. Use real two-action paths for inspection tools.
+    paths = {t["family"]: t["path"] for t in suite.build_six_family_gap_templates()}
+    paths.update(NEW_ACTIONS)
+    templates = []
+    for family, path in paths.items():
+        task = next(t for t in dev if t.family == family)
+        templates.append(dict(path=path, family=family, params=task.params))
+    traces = [s for s in suite.build_six_family_dev_traces() if s.eco_version == l0.eco_version]
+    # Probe a plausible binding error: passing a shipment count as a cent amount.
+    task = next(t for t in dev if t.family == business.SHIPMENT)
+    strong = suite.build_strong_iptc_l0_plan_for_family(task.family, task.params)
+    inspect, settle = strong.steps
+    wrong = replace(
+        settle, args=dict(settle.args, expected_comp_cents="$var.delay_info.eligible_count")
+    )
+    with tempfile.TemporaryDirectory() as work:
+        actual, _, verdict = evaluate_candidate_pair(
+            manifest=l0,
+            task=task,
+            candidate=replace(strong, steps=(inspect, wrong)),
+            grant=_pilot_grant(task),
+            seed_db_path=db,
+            work_root=Path(work),
+        )
+    if actual.primitive_calls_used == 2:
+        for seq, step in enumerate((inspect, wrong), 1):
+            traces.append(
+                TraceStep(
+                    "dev-binding",
+                    seq,
+                    "dev",
+                    l0.eco_version,
+                    step.action,
+                    "1.0.0",
+                    ("delay",) if seq == 2 else (),
+                    ("delay",) if seq == 1 else (),
+                    (),
+                    (),
+                    seq == 1 or verdict.passed,
+                    timestamp="2026-12-13T00:00:00Z",
+                    error_code=actual.error_type if seq == 2 else None,
+                )
+            )
+    return templates, traces
+
+
+def _sealed_evaluation(frozen, db, digest, eco, canary):
+    tasks, _ = suite.build_sealed_blind_60_tasks(digest, eco)
+    if len(tasks) != 60:
+        raise RuntimeError("Incomplete sealed suite")
+
+    def evaluate(task):
+        if canary:
+            task = replace(task, task_id=task.task_id + canary)
+        results = {}
+        for name, manifest in frozen.items():
+            with tempfile.TemporaryDirectory() as work:
+                _, _, verdict = evaluate_candidate_pair(
+                    manifest=manifest,
+                    task=task,
+                    candidate=_pilot_plan(manifest, task),
+                    grant=_pilot_grant(task),
+                    seed_db_path=db,
+                    work_root=Path(work),
+                )
+            results[name] = verdict.passed
+        return task.family, results
+
+    records = {name: [] for name in frozen}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for family, results in pool.map(evaluate, tasks):
+            for name, passed in results.items():
+                records[name].append((family, results["strong_l0"], passed))
+    summaries = {}
+    for name, manifest in frozen.items():
+        summary = build_paired_blind_disclosure(
+            eval_split="blind",
+            baseline_manifest_digest=frozen["strong_l0"].digest,
+            frozen_manifest_digest=manifest.digest,
+            records=records[name],
+            exact_mcnemar_fn=exact_mcnemar_p_value,
+        )
+        if errors := validate_blind_disclosure_v2(summary):
+            raise RuntimeError(errors)
+        summaries[name] = summary
+    return summaries
+
+
+def run_five_arm_pilot(
+    runtime_dir: Path | None = None,
+    *,
+    mode: AdapterMode = AdapterMode.OFFLINE_REPLAY,
+    stage0_lock: bool = True,
+    budget_cap_microusd: int = 0,
+    rounds: int = 1,
+    proposals_per_round: int = 2,
+    max_repair_attempts: int = 1,
+    seed: int = 42,
+    eco_version: str = "eco-v1",
+    pricing: ModelPricing | None = None,
+    api_key: str | None = None,
+    blind_canary: str | None = None,
+    output_json: Path | None = None,
+) -> dict[str, Any]:
+    mode = AdapterMode(mode)
+    if mode == AdapterMode.LIVE_API:
+        if stage0_lock is not False:
+            raise Stage0LiveTransportBlockedError("Pilot live mode locked")
+        if (
+            type(budget_cap_microusd) is not int
+            or budget_cap_microusd <= 0
+            or not isinstance(pricing, ModelPricing)
+            or not isinstance(api_key, str)
+            or not api_key.strip()
+        ):
+            raise ValueError("Live pilot requires positive budget, pricing and API key")
+    elif mode != AdapterMode.OFFLINE_REPLAY:
+        raise ValueError("Unsupported pilot mode")
+    if blind_canary and (
+        len(blind_canary) > 64 or not blind_canary.replace("-", "").replace("_", "").isalnum()
+    ):
+        raise ValueError("Use a short alphanumeric canary")
+    if eco_version not in business.VERSIONS:
+        raise ValueError("Unsupported ecosystem")
+    eco_builder = {
+        "eco-v1": build_eco_v1_snapshot,
+        "eco-v2": build_eco_v2_snapshot,
+        "eco-v3": build_eco_v3_snapshot,
+    }[eco_version]
+    arms = ("strong_l0", "timeevo_cluster", "teal_batched", "real_graph", "shuffled_graph")
+    configs = [
+        EvolutionArmConfig(
+            name, name, rounds, proposals_per_round, max_repair_attempts, seed, eco_version
+        )
+        for name in arms
+    ]
+    root = Path(runtime_dir) if runtime_dir else Path(tempfile.mkdtemp(prefix="pf-pilot-"))
+    root.mkdir(parents=True, exist_ok=True)
+    reserved = {root / f"{name}.sqlite3" for name in (*arms, "budget", "seed")}
+    if any(path.exists() for path in reserved):
+        raise FileExistsError("Use a fresh pilot runtime directory")
+    if output_json and Path(output_json).resolve() in {
+        path.resolve() for path in reserved | {root / "pilot.started"}
+    }:
+        raise ValueError("Report path conflicts with experiment state")
+    # Exclusive experiment marker prevents a rerun after a crash or disclosure.
+    (root / "pilot.started").touch(exist_ok=False)
+    budget = SqliteLedger(root / "budget.sqlite3", budget_cap_microusd=budget_cap_microusd)
+    transport = None
+    if mode == AdapterMode.LIVE_API:
+        transport = build_live_transport(
+            stage0_lock=stage0_lock,
+            pricing=pricing,
+            api_key=api_key,
+            budget_gate=LedgerBudgetGate(budget),
+        )
+    proposer = AutonomousToolProposer(transport or _ScriptedRepair())
+    db = root / "seed.sqlite3"
+    digest = create_transfer_world_snapshot(db)
+    l0 = build_l0_manifest(eco_version, eco_builder(digest).digest)
+    dev = suite.build_dev_benchmark_tasks(digest, eco_version)
+    holdouts = suite.build_holdout_benchmark_tasks(digest, eco_version)
+    templates, traces = _pilot_development(dev, l0, db)
+    evaluate = _pilot_evaluator(dev, holdouts, db)
+    frozen = {}
+    evolution = {}
+    serial = count()
+
+    def synthesize(**public):
+        try:
+            return proposer.propose(
+                reservation_id=f"synthesis-{next(serial)}",
+                now_iso=datetime.now(timezone.utc).isoformat(),
+                **public,
+            ).candidate_plan
+        except ProposalParseError:
+            return None
+
+    for config in configs:
+        name = config.arm_name
+        ledger = SqliteLedger(root / f"{name}.sqlite3")
+        ledger.initialize_l0(l0, datetime.now(timezone.utc).isoformat())
+        result = run_autonomous_evolution_arm(
+            config=config,
+            initial_manifest=l0,
+            initial_snapshot_digest=digest,
+            dev_traces=traces,
+            feasible_templates=templates,
+            router_fn=lambda m, g, k: select_tools(m, g, k)[0],
+            synthesizer_fn=synthesize,
+            four_tier_evaluator_fn=evaluate,
+            promoter_fn=ledger.promote,
+        )
+        epoch, manifest = ledger.get_active_state()
+        if epoch != result.final_epoch or manifest.digest != result.final_manifest_digest:
+            raise RuntimeError("Freeze mismatch")
+        frozen[name] = manifest
+        evolution[name] = result.to_dict()
+    summaries = _sealed_evaluation(frozen, db, digest, eco_version, blind_canary)
+    decision = evaluate_pilot_decision_signals(
+        real_graph_summary=summaries["real_graph"],
+        shuffled_graph_summary=summaries["shuffled_graph"],
+    )
+    costs = budget.budget_summary()
+    report = dict(
+        mode=mode.value,
+        seed=seed,
+        eco_version=eco_version,
+        api_cost_usd=costs["settled_microusd"] / 1_000_000,
+        outbound_calls=transport.outbound_calls if transport else 0,
+        budget=costs,
+        arms={
+            name: dict(evolution=evolution[name], blind_summary=summaries[name]) for name in arms
+        },
+        decision=decision,
+    )
+    encoded = json.dumps(report, ensure_ascii=False, indent=2)
+    if output_json:
+        path = Path(output_json)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(encoded, encoding="utf8")
+    return json.loads(encoded)
+
+
 def cmd_preflight() -> int:
     info = {
         "python": platform.python_version(),
@@ -1349,6 +1725,22 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("preflight", help="Check runtime environment and Stage-0 safety posture")
 
+    pilot = sub.add_parser("run-pilot", help="Run one frozen five-arm pilot")
+    pilot.add_argument("--runtime-dir", type=Path)
+    pilot.add_argument("--mode", choices=["offline_replay", "live_api"], default="offline_replay")
+    pilot.add_argument("--output-json", type=Path)
+    pilot.add_argument("--unlock-live", action="store_true")
+    pilot.add_argument("--pricing-json", type=Path)
+    pilot.add_argument("--eco-version", default="eco-v1")
+    for flag, default in (
+        ("rounds", 1),
+        ("seed", 42),
+        ("proposals-per-round", 2),
+        ("max-repair-attempts", 1),
+        ("budget-cap-microusd", 0),
+    ):
+        pilot.add_argument("--" + flag, type=int, default=default)
+
     p_verify = sub.add_parser("verify-stage0", help="Run full $0 Stage-0 4-tier proof chain")
     p_verify.add_argument("--runtime-dir", default=None)
 
@@ -1369,6 +1761,26 @@ def main(argv: list[str] | None = None) -> int:
     p_rb.add_argument("--eco-version", required=True)
 
     args = parser.parse_args(argv)
+    if args.command == "run-pilot":
+        options = vars(args).copy()
+        options.pop("command")
+        unlocked = options.pop("unlock_live")
+        pricing_path = options.pop("pricing_json")
+        options["mode"] = AdapterMode(args.mode)
+        if options["mode"] == AdapterMode.LIVE_API and unlocked:
+            options["api_key"] = os.getenv("PF_API_KEY") or os.getenv("OPENAI_API_KEY")
+            if pricing_path:
+                options["pricing"] = ModelPricing(
+                    **json.loads(pricing_path.read_text(encoding="utf8"))
+                )
+        print(
+            json.dumps(
+                run_five_arm_pilot(stage0_lock=not unlocked, **options),
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
     if args.command == "preflight":
         return cmd_preflight()
     if args.command == "verify-stage0":
